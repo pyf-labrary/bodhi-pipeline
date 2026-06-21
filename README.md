@@ -7,6 +7,9 @@ A static, read-only snapshot of a finished 17-minute episode — 122 shots, 800+
 
 > Note: the CLI help text and dashboard UI are in Chinese (the project's working language).
 
+![The producer dashboard — overview](docs/img/dashboard-overview.jpg)
+<sub>Overview: live budget, per-stage spend, episode plan and shot-completion at a glance. All screenshots below are the real, read-only public demo.</sub>
+
 ---
 
 ## What this is
@@ -61,6 +64,30 @@ python3 scripts/bodhi-web/export_static.py ./_site
 `scripts/bodhi web` serves a local dashboard that reads the project's own ledgers directly — there is no separate database. Without `--rw` it is fully read-only; `--rw` enables in-place edits (take selection, prompt edits, regen triggers).
 
 `export_static.py` crawls the read-only server and bakes a static site: it forces read-only, removes every edit affordance, bakes query endpoints (runs/events/search) into static JSON, vendors Tailwind locally, and copies **only** the media actually referenced by the API (so nothing sensitive leaks). The result is what you see at the live demo.
+
+## Screenshots
+
+A walk through the 13 views, all from the [live demo](https://dashboard.ssbx.site) of one finished 17-minute episode.
+
+**Shots panel** — every shot as a card: chosen take, frame count, per-shot cost, and filter chips (missing prompt / has take / selected). The grid *is* the cut.
+
+![Shots panel](docs/img/shots-panel.jpg)
+
+**Characters** — the character library: each role's locked design, identity color palette, appearance count and continuity status.
+
+![Characters](docs/img/characters.jpg)
+
+**Continuity (场记)** — a per-scene script-supervisor sheet: location, lighting note, who's on screen, wardrobe and props, regenerated straight from the ledger.
+
+![Continuity](docs/img/continuity.jpg)
+
+**Budget** — running spend vs. cap, broken down by stage, by episode, and the most expensive shots.
+
+![Budget](docs/img/budget.jpg)
+
+**Run ledger** — the append-only `runs.jsonl`: every generation call with its episode, shot, stage, tool, output and cost.
+
+![Run ledger](docs/img/run-ledger.jpg)
 
 ## Layout
 
