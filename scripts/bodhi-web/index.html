@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BODHI · 制片人预览板</title>
+  <script src="/tailwind.js"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"PingFang SC"', '"Hiragino Sans GB"', '"Microsoft YaHei"', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'sans-serif'],
+            mono: ['"JetBrains Mono"', '"SF Mono"', 'Consolas', 'monospace'],
+          },
+          colors: {
+            ink: {
+              50: '#fafaf9', 100: '#f5f5f4', 200: '#e7e5e4', 300: '#d6d3d1',
+              400: '#a8a29e', 500: '#78716c', 600: '#57534e', 700: '#44403c',
+              800: '#292524', 900: '#1c1917', 950: '#0c0a09',
+            },
+            gold: {
+              400: '#c9a36b', 500: '#b08642', 600: '#8a6730',
+            },
+          },
+        }
+      }
+    }
+  </script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="bg-ink-50 text-ink-900 dark:bg-ink-950 dark:text-ink-100 font-sans antialiased overflow-hidden">
+  <div id="app" class="h-screen flex">
+    <!-- Sidebar -->
+    <aside class="w-56 shrink-0 border-r border-ink-200 dark:border-ink-800 bg-white dark:bg-ink-900 flex flex-col">
+      <div class="p-4 border-b border-ink-200 dark:border-ink-800">
+        <h1 class="text-lg font-semibold tracking-tight">BODHI</h1>
+        <p class="text-xs text-ink-500 dark:text-ink-400 mt-0.5">制片人预览板</p>
+      </div>
+      <nav id="nav" class="flex-1 p-2 space-y-0.5 text-sm">
+        <!-- 渲染期填充 -->
+      </nav>
+      <div class="p-3 border-t border-ink-200 dark:border-ink-800 text-xs text-ink-400 dark:text-ink-500 flex items-center justify-between gap-2">
+        <span id="rw-badge"></span>
+        <div class="flex items-center gap-2">
+          <button id="refresh-toggle" class="hover:text-ink-700 dark:hover:text-ink-200" title="自动刷新（10s）">⟳ <span id="refresh-state">off</span></button>
+          <button id="manual-refresh" class="hover:text-ink-700 dark:hover:text-ink-200" title="手动刷新当前页">↻</button>
+          <button id="theme-toggle" class="hover:text-ink-700 dark:hover:text-ink-200" title="切换暗色">◐</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <div class="flex-1 flex flex-col overflow-hidden">
+      <!-- Top bar -->
+      <header class="border-b border-ink-200 dark:border-ink-800 bg-white dark:bg-ink-900 px-4 py-2 flex items-center gap-3">
+        <input id="search-input" type="search" placeholder="搜索 shots / 角色 / 场景 / 道具 …（/）"
+               class="flex-1 max-w-xl px-3 py-1.5 text-sm border border-ink-200 dark:border-ink-700 rounded bg-ink-50 dark:bg-ink-800 focus:outline-none focus:ring-2 focus:ring-gold-500"/>
+        <div id="search-results" class="hidden absolute top-14 left-60 right-4 max-w-3xl bg-white dark:bg-ink-900 border border-ink-200 dark:border-ink-700 rounded-lg shadow-lg z-40 max-h-[70vh] overflow-y-auto"></div>
+      </header>
+      <main id="main" class="flex-1 overflow-y-auto p-6">
+        <div class="text-ink-400">loading…</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal layer -->
+  <div id="modal-root"></div>
+  <!-- Ref picker layer（叠在 shot modal 之上）-->
+  <div id="picker-root"></div>
+  <!-- Lightbox layer -->
+  <div id="lightbox-root"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

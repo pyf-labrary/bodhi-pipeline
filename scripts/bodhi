@@ -1,0 +1,1531 @@
+#!/usr/bin/env python3
+"""bodhi — 流水线状态/日志/账本统一查询 + 事件写入 CLI。
+
+子命令:
+  state [EP]              当前快照（每镜状态、资产 lock、open tasks、今日成本）
+  ledger [EP]             从 runs.jsonl + manual.jsonl 派生的成本报表
+  history shot E01.M07    单镜全时间线（runs / events / takes）
+  history asset PATH      单资产 manifest.jsonl 解读
+  lint [EP] [--only X]    一致性检查；checks: prompts,refs,legacy,timing,selection
+  dailies [EP]            生成今日 DPR markdown 到 episodes/<EP>/dailies/
+  tasks [--role R] [--status open|closed]
+                          列出 task 队列
+  event KIND --ep EP [...] 写一条 state-event
+  select EP.SHOT TAKE     标记 selected take（写 state-event + selected.json）
+  publish ASSET_DIR VER   把指定版本设为该资产的 published
+  verify [EP]             核对所有 manifest/runs：文件是否存在、sha 是否匹配、有无孤儿
+
+每条命令默认输出对终端友好的纯文本；加 --json 输出 JSON。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
+from bodhi_lib import (  # noqa: E402
+    ROOT,
+    append_jsonl,
+    episode_dir,
+    new_task_id,
+    raw_dir,
+    read_jsonl,
+    relpath,
+    runs_path,
+    scene_for_shot,
+    sha256_file,
+    state_events_path,
+    utcnow_iso,
+)
+
+# ── shot 状态机 ───────────────────────────────────────────────────────
+SHOT_STATES = [
+    "plan",
+    "script-bound",
+    "shot-listed",
+    "prompt-ready",
+    "first-frame-ready",
+    "render-in-progress",
+    "render-done",
+    "take-selected",
+    "audio-spotted",
+    "audio-done",
+    "cut-done",
+    "final",
+    "rejected",
+]
+
+EVENT_KINDS = {
+    "shot.status",
+    "shot.take.selected",
+    "shot.take.rejected",
+    "shot.continuity.transition",
+    "asset.publish",
+    "asset.unpublish",
+    "handoff",
+    "task.open",
+    "task.close",
+    "note",
+}
+
+
+# ── helpers ───────────────────────────────────────────────────────────
+
+
+def all_eps() -> list[str]:
+    base = ROOT / "episodes"
+    if not base.exists():
+        return []
+    out = []
+    for d in sorted(base.iterdir()):
+        if d.is_dir() and d.name[:1] == "E":
+            out.append(d.name.split("_", 1)[0])
+    return out
+
+
+def shot_status_view(ep: str) -> dict[str, dict]:
+    """聚合 state-events.jsonl，返回 {shot: {status, last_ts, selected_take}}."""
+    events = read_jsonl(state_events_path(ep))
+    view: dict[str, dict] = {}
+    for ev in events:
+        kind = ev.get("kind")
+        shot = ev.get("shot")
+        if kind == "shot.status" and shot:
+            row = view.setdefault(shot, {"status": "plan", "last_ts": None,
+                                         "selected_take": None})
+            row["status"] = ev.get("to") or row["status"]
+            row["last_ts"] = ev.get("ts")
+        elif kind == "shot.take.selected" and shot:
+            row = view.setdefault(shot, {"status": "take-selected",
+                                         "last_ts": ev.get("ts"),
+                                         "selected_take": None})
+            row["selected_take"] = ev.get("take")
+            if SHOT_STATES.index(row.get("status", "plan")) < SHOT_STATES.index("take-selected"):
+                row["status"] = "take-selected"
+    return view
+
+
+def list_assets() -> list[dict]:
+    """扫描 characters/scenes/props 下的 *.published.json + published.json。"""
+    out = []
+    for top in ("characters", "scenes", "props"):
+        base = ROOT / top
+        if not base.exists():
+            continue
+        for pub in list(base.rglob("*.published.json")) + list(base.rglob("published.json")):
+            try:
+                info = json.loads(pub.read_text(encoding="utf-8"))
+                out.append({
+                    "path": relpath(pub.parent),
+                    "name": info.get("name", pub.parent.name),
+                    "version": info.get("version"),
+                    "ts": info.get("ts"),
+                })
+            except Exception:
+                continue
+    return out
+
+
+def open_tasks(ep: str | None = None) -> list[dict]:
+    paths = ([state_events_path(ep)] if ep else
+             [state_events_path(e) for e in all_eps()] +
+             [ROOT / "series" / "state-events.jsonl"])
+    open_map: dict[str, dict] = {}
+    for p in paths:
+        for ev in read_jsonl(p):
+            if ev.get("kind") == "task.open" and ev.get("task_id"):
+                open_map[ev["task_id"]] = ev
+            elif ev.get("kind") == "task.close" and ev.get("task_id"):
+                open_map.pop(ev["task_id"], None)
+    return list(open_map.values())
+
+
+def runs_today(ep: str | None) -> list[dict]:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    paths = ([runs_path(ep)] if ep else
+             [runs_path(e) for e in all_eps()] +
+             [ROOT / "series" / "runs.jsonl"])
+    out = []
+    for p in paths:
+        for r in read_jsonl(p):
+            if (r.get("ts") or "").startswith(today):
+                out.append(r)
+    return out
+
+
+# ── cmd: state ───────────────────────────────────────────────────────
+
+
+def cmd_state(args):
+    eps = [args.ep] if args.ep else all_eps()
+    out_blocks = []
+    for ep in eps:
+        ed = episode_dir(ep)
+        view = shot_status_view(ep)
+        counts = Counter(v["status"] for v in view.values())
+        runs = runs_today(ep)
+        cost_today = sum(r.get("cost_cny") or 0 for r in runs)
+        block = [f"# {ep}  ({relpath(ed)})"]
+        if not view:
+            block.append("  (no state events yet)")
+        else:
+            for st in SHOT_STATES:
+                if counts.get(st):
+                    shots = sorted([s for s, v in view.items() if v["status"] == st])
+                    block.append(f"  {st:24s} {len(shots):3d}  {','.join(shots)}")
+        block.append(f"  runs today: {len(runs)}   cost today: ¥{cost_today:.2f}")
+        # 未选片提示（有 take 但缺 selected.json 的 shot 数）
+        raw_root = ed / "raw"
+        if raw_root.exists():
+            import re as _re
+            tre = _re.compile(rf"^{ep}\.(M\d+[a-z]?)\.t\d{{3}}\.mp4$")
+            shots_with_takes: dict[str, Path] = {}  # shot → containing dir
+            for f in raw_root.glob("**/*.mp4"):
+                m = tre.match(f.name)
+                if m:
+                    shots_with_takes[m.group(1)] = f.parent
+            unselected = sorted(s for s, d in shots_with_takes.items()
+                                if not (d / f"{ep}.{s}.selected.json").exists())
+            if unselected:
+                block.append(
+                    f"  ⚠ unselected takes: {len(unselected)} shot "
+                    f"({','.join(unselected[:8])}{'...' if len(unselected) > 8 else ''})"
+                    f"  → bodhi lint {ep} --only selection"
+                )
+        ot = open_tasks(ep)
+        if ot:
+            block.append(f"  open tasks: {len(ot)}")
+            for t in ot[:10]:
+                block.append(f"    {t.get('task_id')}  {t.get('role','-')}  {t.get('action','-')}  due {t.get('due','-')}")
+        out_blocks.append("\n".join(block))
+
+    print("\n\n".join(out_blocks))
+    print()
+    assets = list_assets()
+    if assets:
+        print(f"# Assets ({len(assets)} published)")
+        by_top = defaultdict(list)
+        for a in assets:
+            top = a["path"].split("/", 1)[0]
+            by_top[top].append(a)
+        for top, lst in by_top.items():
+            print(f"  {top}: {len(lst)}")
+
+
+# ── cmd: ledger ──────────────────────────────────────────────────────
+
+
+def cmd_ledger(args):
+    eps = [args.ep] if args.ep else all_eps()
+    grand = 0.0
+    for ep in eps:
+        runs = read_jsonl(runs_path(ep))
+        manual_path = ROOT / "ledger" / f"{ep}.manual.jsonl"
+        manual = read_jsonl(manual_path)
+        legacy_path = ROOT / "ledger" / f"{ep}.jsonl"
+        legacy = read_jsonl(legacy_path) if legacy_path.exists() else []
+
+        by_stage: dict[str, tuple[int, float]] = {}
+        for r in runs:
+            stage = r.get("stage", "?")
+            cnt, cost = by_stage.get(stage, (0, 0.0))
+            by_stage[stage] = (cnt + 1, cost + (r.get("cost_cny") or 0))
+        for m in manual:
+            stage = m.get("kind", "manual")
+            cnt, cost = by_stage.get(stage, (0, 0.0))
+            by_stage[stage] = (cnt + 1, cost + (m.get("cost_cny") or 0))
+
+        legacy_cost = sum((m.get("cost_cny") or 0) for m in legacy)
+
+        ep_total = sum(c for _, c in by_stage.values()) + legacy_cost
+        grand += ep_total
+
+        print(f"# {ep}  total ¥{ep_total:.2f}")
+        for stage in sorted(by_stage):
+            cnt, cost = by_stage[stage]
+            print(f"  {stage:20s} {cnt:4d} runs   ¥{cost:8.2f}")
+        if legacy:
+            print(f"  (legacy ledger {legacy_path.name}: ¥{legacy_cost:.2f}  {len(legacy)} entries)")
+        # manual.jsonl 状态注释（避免 0 字节空文件被误认为流水线 bug）
+        if not manual:
+            note = "未记录" if not manual_path.exists() else "0 entries（真人配音 / 外购未发生）"
+            print(f"  (manual {manual_path.name}: {note})")
+        print()
+    if len(eps) > 1:
+        print(f"GRAND TOTAL: ¥{grand:.2f}")
+
+
+# ── cmd: history ─────────────────────────────────────────────────────
+
+
+def cmd_history(args):
+    target = args.target  # e.g. "shot E01.M07" or "asset characters/恒伽达/base"
+    if args.kind == "shot":
+        try:
+            ep, shot = target.split(".", 1)
+        except ValueError:
+            print("usage: bodhi history shot E01.M07", file=sys.stderr)
+            sys.exit(2)
+        events = [e for e in read_jsonl(state_events_path(ep))
+                  if e.get("shot") == shot]
+        runs = [r for r in read_jsonl(runs_path(ep))
+                if r.get("shot") == shot]
+        timeline = []
+        for e in events:
+            timeline.append((e.get("ts"), "EVT", e))
+        for r in runs:
+            timeline.append((r.get("ts"), "RUN", r))
+        timeline.sort(key=lambda x: x[0] or "")
+        print(f"# {ep}.{shot}  ({len(events)} events, {len(runs)} runs)")
+        for ts, kind, rec in timeline:
+            if kind == "RUN":
+                print(f"  {ts}  RUN  {rec.get('tool')}  exit={rec.get('exit')}  "
+                      f"→ {rec.get('out_path') or '-'}  ¥{rec.get('cost_cny') or 0:.2f}")
+            else:
+                k = rec.get("kind")
+                if k == "shot.status":
+                    print(f"  {ts}  EVT  status: {rec.get('from')} → {rec.get('to')}  by {rec.get('by','-')}")
+                elif k == "shot.take.selected":
+                    print(f"  {ts}  EVT  selected take t{rec.get('take'):03d}  by {rec.get('by','-')}  reason={rec.get('reason','-')}")
+                else:
+                    print(f"  {ts}  EVT  {k}  {json.dumps(rec, ensure_ascii=False)}")
+    elif args.kind == "asset":
+        # target 可以是 asset_dir 或 asset_dir/<name>
+        candidate = ROOT / target
+        manifests = []
+        if candidate.is_dir():
+            manifests = sorted(candidate.glob("*.manifest.jsonl"))
+        else:
+            mp = candidate.with_suffix(".manifest.jsonl")
+            mp_alt = candidate.parent / f"{candidate.name}.manifest.jsonl"
+            for m in (mp, mp_alt):
+                if m.exists():
+                    manifests = [m]
+                    break
+        if not manifests:
+            print(f"no manifest at {candidate}", file=sys.stderr)
+            sys.exit(1)
+        for mp in manifests:
+            print(f"# {relpath(mp)}")
+            for row in read_jsonl(mp):
+                vstr = f"v{row.get('version'):03d}" if row.get("version") is not None else "v???"
+                print(f"  {vstr}  {row.get('ts')}  "
+                      f"by={row.get('by','-')}  cost=¥{row.get('cost_cny') or 0:.2f}  "
+                      f"sha={(row.get('sha256') or '')[:12]}")
+    elif args.kind == "character":
+        # bodhi history character 恒伽达 [E01]
+        # 列该角色被哪些 shot 用了，哪个 base/expressions 版本
+        # 数据源：character-lock.jsonl（新）+ runs.jsonl input_refs 派生（兼容历史）
+        char_name = args.target
+        ep_filter = getattr(args, "ep", None)
+        eps = [ep_filter] if ep_filter else all_eps()
+        all_rows = []
+        for ep in eps:
+            # 优先 character-lock.jsonl
+            cl_path = episode_dir(ep) / "character-lock.jsonl"
+            for row in read_jsonl(cl_path):
+                if row.get("character") == char_name:
+                    all_rows.append({**row, "_source": "lock", "_ep": ep})
+            # 历史 runs.jsonl input_refs 派生（character-lock.jsonl 没记的）
+            seen = {(r.get("shot"), r.get("asset_kind"), r.get("asset"))
+                    for r in all_rows if r.get("_ep") == ep}
+            for r in read_jsonl(runs_path(ep)):
+                shot = r.get("shot")
+                if not shot:
+                    continue
+                for ir in r.get("input_refs") or []:
+                    p = ir.get("path") or ""
+                    import re as _re
+                    m = _re.match(
+                        r"^characters/([^/]+)/(base|expressions|costumes|poses)/"
+                        r"([^/]+?)(?:\.v(\d{3}))?\.([a-z0-9]+)$", p)
+                    if not m or m.group(1) != char_name:
+                        continue
+                    key = (shot, m.group(2), m.group(3))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    all_rows.append({
+                        "ts": r.get("ts"),
+                        "_ep": ep,
+                        "shot": shot,
+                        "character": m.group(1),
+                        "asset_kind": m.group(2),
+                        "asset": m.group(3),
+                        "version": int(m.group(4)) if m.group(4) else None,
+                        "run_id": r.get("run_id"),
+                        "_source": "derived",
+                    })
+        if not all_rows:
+            print(f"# character '{char_name}' 未出现在任何 shot 的 input_refs", file=sys.stderr)
+            sys.exit(0)
+        # 按 ep + shot 排序
+        all_rows.sort(key=lambda r: (r.get("_ep") or "", r.get("shot") or ""))
+        print(f"# character: {char_name}  ({len(all_rows)} uses)")
+        print(f"{'ep':<6}{'shot':<8}{'kind':<14}{'asset':<25}{'ver':<6}{'src':<8}{'ts':<22}")
+        for r in all_rows:
+            ver = f"v{r['version']:03d}" if r.get("version") else "—"
+            print(f"{r.get('_ep',''):<6}{r.get('shot',''):<8}"
+                  f"{r.get('asset_kind',''):<14}{r.get('asset',''):<25}"
+                  f"{ver:<6}{r.get('_source',''):<8}{(r.get('ts','') or '')[:19]:<22}")
+    else:
+        print("usage: bodhi history [shot|asset|character] TARGET [--ep EP]", file=sys.stderr)
+        sys.exit(2)
+
+
+# ── cmd: lint ─────────────────────────────────────────────────────────
+
+
+def _load_shot_list(ep: str):
+    """读 episodes/<EP>/04_shot-list/{_meta.json, S*.json}，返回 (meta_dict_or_None, shots_list)。
+
+    shot list 从 v4.3 起按场拆分：_meta.json 顶层元数据 + 每场 S*.json 内 shots[]。
+    按 _meta.scene_order 顺序聚合 shots[]；shots 在各自场内已是镜次顺序。
+    """
+    sl_dir = episode_dir(ep) / "04_shot-list"
+    if not sl_dir.is_dir():
+        return None, []
+    meta_path = sl_dir / "_meta.json"
+    if not meta_path.exists():
+        return None, []
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    scene_order = meta.get("scene_order") or []
+    shots: list[dict] = []
+    for sid in scene_order:
+        sp = sl_dir / f"{sid}.json"
+        if not sp.exists():
+            continue
+        sd = json.loads(sp.read_text(encoding="utf-8"))
+        for s in sd.get("shots", []):
+            # 注入 scene_id 方便下游聚合
+            if "_scene_id" not in s:
+                s["_scene_id"] = sid
+            shots.append(s)
+    return meta, shots
+
+
+def _fmt_tc(sec: float) -> str:
+    """秒 → M:SS.s 格式（与 audio-script 一致）。"""
+    m = int(sec // 60)
+    s = sec - m * 60
+    return f"{m}:{s:04.1f}"
+
+
+def _lint_prompts(ep: str, issues: list[str]) -> None:
+    _raw, shots = _load_shot_list(ep)
+    shot_ids = [s.get("id") or s.get("shot_id") or s.get("shot")
+                for s in shots if isinstance(s, dict)]
+    prompts_root = episode_dir(ep) / ".prompts"
+    if prompts_root.exists() and shot_ids:
+        prompt_ids = sorted(p.stem for p in prompts_root.glob("**/M*.json")
+                            if not p.stem.endswith(".v2")
+                            and not p.stem.endswith(".first-frame"))
+        missing = [s for s in shot_ids if s and s not in prompt_ids]
+        extra = [p for p in prompt_ids if p not in shot_ids]
+        if missing:
+            issues.append(f"{ep}: shot-list 有镜头但缺 prompt: {','.join(missing)}")
+        if extra:
+            issues.append(f"{ep}: prompt 多于 shot-list: {','.join(extra)}")
+
+
+def _lint_refs(ep: str, issues: list[str]) -> None:
+    for r in read_jsonl(runs_path(ep)):
+        for ref in r.get("input_refs") or []:
+            p = ref.get("path") or ""
+            if ".v" in p and (ROOT / p).parent.joinpath("published.json").exists():
+                asset_dir = (ROOT / p).parent
+                pub = json.loads((asset_dir / "published.json").read_text(encoding="utf-8"))
+                cur_v = int(pub["version"])
+                used_v = None
+                try:
+                    used_v = int(p.split(".v")[-1].split(".")[0])
+                except Exception:
+                    pass
+                if used_v is not None and used_v < cur_v:
+                    issues.append(
+                        f"{ep}: run {r['run_id']} 引用 {p}（v{used_v}），"
+                        f"该资产 published 已升至 v{cur_v}"
+                    )
+
+
+def _lint_legacy(ep: str, issues: list[str]) -> None:
+    # _legacy/ 是 episode 级归档目录，主动放进去的 session 产物不算"残留"。
+    # 历史上这个 check 是为了抓 v3 → v4 迁移漏掉的文件；保留 placeholder 以便将来若加新规则可用。
+    return
+
+
+def _lint_timing(ep: str, issues: list[str]) -> None:
+    """校验 shot-list 累加 = 标称总长；audio-script 各镜时间码 = shot-list 推算入/出点。"""
+    import re as _re
+    raw, shots = _load_shot_list(ep)
+    if not shots:
+        return
+    # 1. shot-list 自洽：sum(duration_sec) ?= total_duration_sec
+    durations = {}
+    cursor = 0.0
+    in_out: dict[str, tuple[float, float]] = {}
+    # raw_take_duration_sec：若 shot 显式声明 raw take 比 duration_sec 长（剪辑时裁前）
+    raw_take_durations: dict[str, float] = {}
+    for s in shots:
+        if not isinstance(s, dict):
+            continue
+        sid = s.get("id") or s.get("shot_id") or s.get("shot")
+        d = s.get("duration_sec")
+        if sid is None or d is None:
+            continue
+        durations[sid] = float(d)
+        in_out[sid] = (cursor, cursor + float(d))
+        cursor += float(d)
+        rt = s.get("raw_take_duration_sec")
+        if rt is not None:
+            raw_take_durations[sid] = float(rt)
+    real_total = cursor
+    declared = (raw or {}).get("total_duration_sec")
+    target = (raw or {}).get("target_duration_sec")
+    if declared is not None and abs(real_total - float(declared)) > 0.5:
+        issues.append(
+            f"{ep}: shot-list 累加 = {real_total:.0f}s ≠ "
+            f"声明 total_duration_sec = {declared}s（偏差 "
+            f"{real_total - float(declared):+.0f}s）；修 .total_duration_sec 字段"
+        )
+    if target and real_total - float(target) > 30:
+        issues.append(
+            f"{ep}: shot-list 累加 {real_total:.0f}s 超出 target {target}s "
+            f"过多（+{real_total - float(target):.0f}s）"
+        )
+
+    # 2. audio-script 时间码 vs shot-list 推算
+    audio_path = episode_dir(ep) / "06_audio-script.md"
+    if not audio_path.exists():
+        return
+    audio_text = audio_path.read_text(encoding="utf-8")
+    # 顶部声明 "总时长 = X (Ys)" 校对
+    m = _re.search(r"总时长\s*=\s*[0-9:]+\s*[（(]\s*(\d+)\s*s\s*[)）]", audio_text)
+    if m:
+        declared_audio = int(m.group(1))
+        if abs(declared_audio - real_total) > 0.5:
+            issues.append(
+                f"{ep}: 06_audio-script.md 顶部声明总时长 = {declared_audio}s，"
+                f"但 shot-list 累加 = {real_total:.0f}s（偏差 "
+                f"{declared_audio - real_total:+.0f}s）；修 audio-script 顶部"
+            )
+    # 各镜时间码：抓形如 "M07 | 0:50.0–0:56.0"（管道分隔的 spotting 表）
+    pat = _re.compile(
+        r"\|\s*\*?\*?(M\d+[a-z]?)\*?\*?\s*\|\s*"
+        r"(\d+):(\d+\.\d+)\s*[–-]\s*(\d+):(\d+\.\d+)"
+    )
+    tol = 0.5
+    mismatches = []
+    for line in audio_text.splitlines():
+        mm = pat.search(line)
+        if not mm:
+            continue
+        sid = mm.group(1)
+        ain = int(mm.group(2)) * 60 + float(mm.group(3))
+        aout = int(mm.group(4)) * 60 + float(mm.group(5))
+        if sid not in in_out:
+            continue  # audio-script 提到的镜可能是删掉的旧镜
+        sin, sout = in_out[sid]
+        if abs(ain - sin) > tol or abs(aout - sout) > tol:
+            mismatches.append(
+                f"  {sid}: audio={_fmt_tc(ain)}–{_fmt_tc(aout)} "
+                f"vs shot-list={_fmt_tc(sin)}–{_fmt_tc(sout)} "
+                f"(偏差 {ain - sin:+.1f}s / {aout - sout:+.1f}s)"
+            )
+    if mismatches:
+        issues.append(
+            f"{ep}: 06_audio-script.md 中 {len(mismatches)} 个镜时间码与 shot-list 不符:"
+            + "\n" + "\n".join(mismatches[:20])
+            + (f"\n  ... 还有 {len(mismatches) - 20} 个未列" if len(mismatches) > 20 else "")
+        )
+
+    # 3. scene-level 章节标题：「### § 4.x 场景 N（Mxx–Myy）... （a:b–c:d / Ns）」
+    scene_pat = _re.compile(
+        r"场景\s*\S+\s*[（(]\s*(M\d+[a-z]?)\s*[–-]\s*(M\d+[a-z]?)\s*[)）]"
+        r"[^（(]*[（(]\s*(\d+):(\d+(?:\.\d+)?)\s*[–-]\s*(\d+):(\d+(?:\.\d+)?)"
+        r"\s*/\s*(\d+)\s*s\s*[)）]"
+    )
+    def _shot_sort_key(sid):
+        mm = _re.match(r"M(\d+)([a-z]?)", sid)
+        return (int(mm.group(1)), mm.group(2)) if mm else (9999, "")
+    sorted_shots = sorted(in_out.keys(), key=_shot_sort_key)
+    scene_mismatches = []
+    for line in audio_text.splitlines():
+        sm = scene_pat.search(line)
+        if not sm:
+            continue
+        start, end = sm.group(1), sm.group(2)
+        ain = int(sm.group(3)) * 60 + float(sm.group(4))
+        aout = int(sm.group(5)) * 60 + float(sm.group(6))
+        adur = int(sm.group(7))
+        if start not in in_out or end not in in_out:
+            continue
+        # 范围内全部 shot（含微镜）的 in_out
+        sk = _shot_sort_key(start)
+        ek = _shot_sort_key(end)
+        in_range = [s for s in sorted_shots
+                    if sk <= _shot_sort_key(s) <= (ek[0], ek[1] + "z")]
+        if not in_range:
+            continue
+        sin = in_out[in_range[0]][0]
+        sout = in_out[in_range[-1]][1]
+        sdur = sout - sin
+        if (abs(ain - sin) > tol or abs(aout - sout) > tol
+                or abs(adur - sdur) > tol):
+            scene_mismatches.append(
+                f"  场景 {start}-{end}: audio={_fmt_tc(ain)}–{_fmt_tc(aout)}/{adur}s "
+                f"vs shot-list={_fmt_tc(sin)}–{_fmt_tc(sout)}/{sdur:.0f}s"
+            )
+    if scene_mismatches:
+        issues.append(
+            f"{ep}: 06_audio-script.md 中 {len(scene_mismatches)} 个场景标题"
+            f"时间码与 shot-list 不符:\n" + "\n".join(scene_mismatches[:20])
+            + (f"\n  ... 还有 {len(scene_mismatches) - 20} 个" if len(scene_mismatches) > 20 else "")
+        )
+
+    # 4. raw/ take 实际视频时长 vs shot-list duration_sec
+    import subprocess as _sp
+    raw_root = episode_dir(ep) / "raw"
+    if raw_root.exists():
+        take_pat = _re.compile(rf"^{ep}\.(M\d+[a-z]?)\.t\d{{3}}\.mp4$")
+        take_issues = []
+        # 优先从 runs.jsonl 读 media_duration_s（新 wrapper 写的）；缺失则 ffprobe
+        runs_by_path: dict[str, dict] = {}
+        for r in read_jsonl(runs_path(ep)):
+            op = r.get("out_path")
+            if op and op.endswith(".mp4"):
+                runs_by_path[op] = r
+        for f in sorted(raw_root.glob("**/*.mp4")):
+            m = take_pat.match(f.name)
+            if not m:
+                continue
+            sid = m.group(1)
+            if sid not in in_out:
+                continue
+            # 若 shot 显式声明 raw_take_duration_sec，按它比；
+            # 否则按 shot-list duration_sec 比
+            target_dur = raw_take_durations.get(
+                sid, in_out[sid][1] - in_out[sid][0],
+            )
+            rec = runs_by_path.get(relpath(f))
+            real_dur = (rec or {}).get("media_duration_s")
+            if real_dur is None:
+                # historical migrate 把视频时长写在 duration_s；启发判定：值 < 60 才信
+                d = (rec or {}).get("duration_s")
+                if d is not None and d < 60:
+                    real_dur = d
+            if real_dur is None:
+                try:
+                    r = _sp.run(
+                        ["ffprobe", "-v", "error", "-select_streams", "v",
+                         "-show_entries", "stream=duration",
+                         "-of", "default=noprint_wrappers=1:nokey=1", str(f)],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    real_dur = round(float(r.stdout.strip()), 2)
+                except (_sp.SubprocessError, ValueError, FileNotFoundError):
+                    continue
+            if abs(real_dur - target_dur) > 1.0:
+                take_issues.append(
+                    f"  {f.name}: 实际 {real_dur:.1f}s vs shot-list {target_dur:.0f}s "
+                    f"(偏差 {real_dur - target_dur:+.1f}s)"
+                )
+        if take_issues:
+            issues.append(
+                f"{ep}: {len(take_issues)} 个 take 实际视频时长与 shot-list 不符:\n"
+                + "\n".join(take_issues[:20])
+                + (f"\n  ... 还有 {len(take_issues) - 20} 个" if len(take_issues) > 20 else "")
+            )
+
+
+def _lint_selection(ep: str, issues: list[str]) -> None:
+    """raw/ 里有 video-gen take 但无 selected.json 的 shot，未选片。"""
+    import re as _re
+    raw_root = episode_dir(ep) / "raw"
+    if not raw_root.exists():
+        return
+    shots_with_takes: dict[str, tuple[int, Path]] = {}  # shot → (count, dir)
+    take_re = _re.compile(rf"^{ep}\.(M\d+[a-z]?)\.t(\d{{3}})\.mp4$")
+    for f in raw_root.glob("**/*.mp4"):
+        m = take_re.match(f.name)
+        if m:
+            sid = m.group(1)
+            cnt, _ = shots_with_takes.get(sid, (0, f.parent))
+            shots_with_takes[sid] = (cnt + 1, f.parent)
+    unselected = []
+    for sid, (n, d) in sorted(shots_with_takes.items()):
+        if not (d / f"{ep}.{sid}.selected.json").exists():
+            unselected.append(f"{sid}({n} takes)")
+    if unselected:
+        issues.append(
+            f"{ep}: {len(unselected)} 个 shot 有 take 但未 select: "
+            + ", ".join(unselected[:15])
+            + (" ..." if len(unselected) > 15 else "")
+            + "\n  修复: bodhi select EP.SHOT <take> --reason \"...\""
+        )
+
+
+_GENERIC_LOCK_REASONS = {
+    "", "initial publish", "initial migration",
+    "initial migration; latest by mtime",
+    "auto-published by bodhi-run",
+}
+
+
+def _lint_lock_reasons(ep: str, issues: list[str]) -> None:
+    """扫所有 published.json，列 lock_reason 笼统或缺失的资产。"""
+    generic = []
+    for top in ("characters", "scenes", "props", "episodes"):
+        base = ROOT / top
+        if not base.exists():
+            continue
+        for pub in base.rglob("*.published.json"):
+            if "_legacy" in pub.parts or "_archive" in pub.parts:
+                continue
+            try:
+                info = json.loads(pub.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            reason = (info.get("lock_reason") or "").strip()
+            # 白名单 + 短文本判定笼统
+            if reason in _GENERIC_LOCK_REASONS or len(reason) < 15:
+                generic.append(f"  {relpath(pub)}: \"{reason}\"")
+        # 也扫 published.json（非 flat 版）
+        for pub in base.rglob("published.json"):
+            if "_legacy" in pub.parts or "_archive" in pub.parts:
+                continue
+            try:
+                info = json.loads(pub.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            reason = (info.get("lock_reason") or "").strip()
+            if reason in _GENERIC_LOCK_REASONS or len(reason) < 15:
+                generic.append(f"  {relpath(pub)}: \"{reason}\"")
+    if generic:
+        # 这是 series-level 问题，不挂 ep
+        marker = ep if ep else "global"
+        issues.append(
+            f"{marker}: {len(generic)} 个 published.json lock_reason 笼统/缺失"
+            f"（建议补写「为啥选这版」具体理由）:\n"
+            + "\n".join(generic[:15])
+            + (f"\n  ... 还有 {len(generic) - 15} 个" if len(generic) > 15 else "")
+        )
+
+
+_LINT_CHECKS = {
+    "prompts": _lint_prompts,
+    "refs": _lint_refs,
+    "legacy": _lint_legacy,
+    "timing": _lint_timing,
+    "selection": _lint_selection,
+    "lock-reasons": _lint_lock_reasons,
+}
+
+
+def cmd_lint(args):
+    eps = [args.ep] if args.ep else all_eps()
+    only = (args.only or "").split(",") if args.only else []
+    only = [c for c in only if c]
+    checks = only or list(_LINT_CHECKS.keys())
+    unknown = [c for c in checks if c not in _LINT_CHECKS]
+    if unknown:
+        print(f"unknown lint checks: {unknown}; valid: {list(_LINT_CHECKS)}",
+              file=sys.stderr)
+        sys.exit(2)
+    issues: list[str] = []
+    for ep in eps:
+        for c in checks:
+            try:
+                _LINT_CHECKS[c](ep, issues)
+            except Exception as e:
+                issues.append(f"{ep}: lint:{c} crashed: {e!r}")
+    if not issues:
+        print(f"OK ({','.join(checks)})")
+        return
+    for x in issues:
+        print(f"WARN  {x}")
+    sys.exit(1)
+
+
+# ── cmd: dailies ──────────────────────────────────────────────────────
+
+
+def cmd_dailies(args):
+    eps = [args.ep] if args.ep else all_eps()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for ep in eps:
+        runs = [r for r in read_jsonl(runs_path(ep)) if (r.get("ts") or "").startswith(today)]
+        events = [e for e in read_jsonl(state_events_path(ep)) if (e.get("ts") or "").startswith(today)]
+        cost = sum(r.get("cost_cny") or 0 for r in runs)
+        out_dir = episode_dir(ep) / "dailies"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{today}.md"
+        lines = [
+            f"# {ep} · DPR · {today}",
+            "",
+            f"- runs: {len(runs)}   cost: ¥{cost:.2f}",
+            f"- events: {len(events)}",
+            "",
+            "## Runs",
+        ]
+        if not runs:
+            lines.append("- (none)")
+        for r in runs:
+            lines.append(
+                f"- `{r.get('run_id')}` {r.get('stage')} `{r.get('tool')}` "
+                f"shot={r.get('shot') or '-'} exit={r.get('exit')} "
+                f"→ {r.get('out_path') or '-'}  ¥{r.get('cost_cny') or 0:.2f}"
+            )
+        lines += ["", "## Events"]
+        if not events:
+            lines.append("- (none)")
+        for e in events:
+            lines.append(f"- {e.get('ts')} `{e.get('kind')}` {json.dumps({k:v for k,v in e.items() if k not in ('ts','kind')}, ensure_ascii=False)}")
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"wrote {relpath(out_path)}  ({len(runs)} runs, {len(events)} events, ¥{cost:.2f})")
+
+
+# ── cmd: tasks ────────────────────────────────────────────────────────
+
+
+def cmd_tasks(args):
+    rows = open_tasks(args.ep)
+    if args.role:
+        rows = [t for t in rows if t.get("role") == args.role]
+    if not rows:
+        print("(no open tasks)")
+        return
+    for t in rows:
+        print(f"  {t.get('task_id')}  ep={t.get('ep','-')}  role={t.get('role','-')}  "
+              f"action={t.get('action','-')}  due={t.get('due','-')}  "
+              f"opened={t.get('ts','-')}")
+
+
+# ── cmd: event ────────────────────────────────────────────────────────
+
+
+def cmd_event(args):
+    if args.kind not in EVENT_KINDS:
+        print(f"unknown event kind: {args.kind}  (valid: {sorted(EVENT_KINDS)})",
+              file=sys.stderr)
+        sys.exit(2)
+    rec = {"ts": utcnow_iso(), "kind": args.kind, "ep": args.ep}
+    if args.shot:
+        rec["shot"] = args.shot
+    if args.by:
+        rec["by"] = args.by
+    if args.note:
+        rec["note"] = args.note
+    for kv in args.field or []:
+        if "=" not in kv:
+            print(f"--field expects key=value, got {kv}", file=sys.stderr)
+            sys.exit(2)
+        k, v = kv.split("=", 1)
+        # 数字尝试解析
+        try:
+            v_parsed = int(v)
+        except ValueError:
+            try:
+                v_parsed = float(v)
+            except ValueError:
+                v_parsed = v
+        rec[k] = v_parsed
+    if args.kind == "task.open":
+        rec.setdefault("task_id", new_task_id())
+    append_jsonl(state_events_path(args.ep), rec)
+    print(json.dumps(rec, ensure_ascii=False))
+
+
+# ── cmd: select ───────────────────────────────────────────────────────
+
+
+def cmd_select(args):
+    try:
+        ep, shot = args.target.split(".", 1)
+    except ValueError:
+        print("usage: bodhi select E01.M07 2", file=sys.stderr)
+        sys.exit(2)
+    take = int(args.take)
+    rd = raw_dir(ep, shot)
+    fname_candidates = list(rd.glob(f"{ep}.{shot}.t{take:03d}.*"))
+    if not fname_candidates:
+        # fallback：扫整个 raw/ 树以兼容历史扁平结构
+        fname_candidates = list((episode_dir(ep) / "raw").glob(f"**/{ep}.{shot}.t{take:03d}.*"))
+        if fname_candidates:
+            rd = fname_candidates[0].parent
+    if not fname_candidates:
+        print(f"warn: no take file matches {ep}.{shot}.t{take:03d}.*", file=sys.stderr)
+    sel_path = rd / f"{ep}.{shot}.selected.json"
+    sel_path.parent.mkdir(parents=True, exist_ok=True)
+    sel_path.write_text(json.dumps({
+        "ep": ep, "shot": shot, "take": take,
+        "ts": utcnow_iso(), "by": args.by or "director",
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rec = {"ts": utcnow_iso(), "kind": "shot.take.selected", "ep": ep,
+           "shot": shot, "take": take, "by": args.by or "director",
+           "reason": args.reason}
+    append_jsonl(state_events_path(ep), rec)
+    print(f"selected {ep}.{shot} take {take}  → {relpath(sel_path)}")
+
+
+# ── cmd: tts ──────────────────────────────────────────────────────────
+
+
+def _doubao_instruction(emotion: str | None, persona: str | None) -> str | None:
+    """把 [DX 角色，情绪] 的情绪 + voice.json persona 拼成豆包 context_texts 指令。
+    豆包 Seed-TTS 2.0 的指令式情感（context_texts）是 *能用* 的（不像本账号 cosyvoice 一传 instruction 就挂），
+    所以情绪在这里自动转成自然语言指令，无需用户每次手填。该字段不计费。"""
+    parts = []
+    if emotion:
+        parts.append(f"用「{emotion}」的语气、情绪要饱满到位")
+    if persona:
+        parts.append(f"贴合『{persona}』这个人物")
+    if not parts:
+        return None
+    return "请" + "，".join(parts) + "，自然地说出下面这句话："
+
+
+def _parse_line_tag(raw: str):
+    """'[DX 庙神，颤声惊惶] 大事不好…' → (char, emotion, body)。
+    '[VO 央视腔] …' → (None, '央视腔', body)。无标签 → (None, None, raw)。"""
+    import re
+    if not raw:
+        return None, None, ""
+    m = re.match(r"^\s*\[(DX|VO)\s*([^\]]*)\]\s*(.*)$", raw, re.S)
+    if not m:
+        return None, None, raw.strip()
+    tag, meta, body = m.group(1), m.group(2).strip(), m.group(3).strip()
+    char = emotion = None
+    if tag == "DX" and meta:
+        parts = re.split(r"[，,、]\s*", meta, maxsplit=1)
+        char = parts[0].strip() or None
+        emotion = parts[1].strip() if len(parts) > 1 else None
+    elif tag == "VO":
+        emotion = meta or None
+    return char, emotion, body
+
+
+def _load_voice_binding(char: str | None) -> dict | None:
+    """读 voices/<char>/voice.json（机器可读音色绑定）；缺失返回 None。"""
+    if not char:
+        return None
+    p = ROOT / "voices" / char / "voice.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"warn: voices/{char}/voice.json 解析失败: {e}", file=sys.stderr)
+        return None
+
+
+def cmd_tts(args):
+    """按 shot 配音：读 shot-list 台词 + 角色 voice.json 绑定 → 走 bodhi-run 生成 →
+    自动落 audio/<scene>/<EP>.<shot>.<kind>.mp3（dashboard 按 shot 自动收该音轨可预览）。
+
+    情绪来源：shot-list 的 [DX 角色，情绪] 标签里的「情绪」。
+      cosyvoice → 拼进 --instruction（persona + 情绪）；
+      qwen/fish → 无 instruction 通道，情绪靠台词文本 + 音色体现。
+    """
+    import subprocess
+    try:
+        ep, shot = args.target.split(".", 1)
+    except ValueError:
+        print("usage: bodhi tts E01.M12 [--kind dx|vo] [--text ...] [--voice ...]",
+              file=sys.stderr)
+        sys.exit(2)
+    kind = args.kind
+    _meta, shots = _load_shot_list(ep)
+    shot_d = next((s for s in shots if s.get("id") == shot), None)
+    scene = scene_for_shot(ep, shot)
+
+    raw = ""
+    if shot_d:
+        raw = (shot_d.get("dialogue") if kind == "dx" else shot_d.get("vo")) or ""
+    tag_char, tag_emotion, body = _parse_line_tag(raw)
+    text = args.text if args.text is not None else body
+    if not text or not text.strip():
+        field = "dialogue" if kind == "dx" else "vo"
+        print(f"bodhi tts: {ep}.{shot} kind={kind} 无可配文本"
+              f"（shot-list {field} 为空且未给 --text）", file=sys.stderr)
+        sys.exit(2)
+    char = args.char or tag_char
+    emotion = args.emotion or tag_emotion
+
+    binding = _load_voice_binding(char)
+    b = binding or {}
+    tool = args.tool or b.get("tool") or "tts-dashscope"
+    model = args.model or b.get("model") or "qwen3-tts-flash"
+    voice = args.voice or b.get("voice")
+    speed = args.speed if args.speed is not None else b.get("speed")
+    persona = b.get("persona") or ""
+    cost = args.cost_cny if args.cost_cny is not None else b.get("cost_cny", 0.10)
+
+    is_cosy = "cosyvoice" in model
+    is_qwen = "qwen" in model
+    is_fish = "fish" in tool
+    is_doubao = "doubao" in tool
+    if not voice and not is_qwen:
+        print(f"bodhi tts: 角色 {char!r} 无 voice 绑定（voices/{char}/voice.json 缺失）"
+              f"且未给 --voice/--tool。先建绑定或显式 --tool/--model/--voice。",
+              file=sys.stderr)
+        sys.exit(2)
+
+    adir = (episode_dir(ep) / "audio" / scene) if scene else (episode_dir(ep) / "audio")
+    adir.mkdir(parents=True, exist_ok=True)
+    out_rel = relpath(adir / f"{ep}.{shot}.{kind}.mp3")
+
+    tool_args = ["--text", text]
+    if is_fish:
+        if voice:
+            tool_args += ["--ref-id", voice]
+        if speed is not None:
+            tool_args += ["--speed", str(speed)]
+        if b.get("temperature") is not None:
+            tool_args += ["--temperature", str(b["temperature"])]
+    elif is_doubao:
+        # 豆包 Seed-TTS 2.0：指令式情感（context_texts）能用 → 情绪自动转指令，无需手填。
+        tool_args += ["--model", model]
+        if voice:
+            tool_args += ["--voice", voice]
+        if speed is not None:
+            tool_args += ["--speed", str(speed)]
+        tool_args += ["--auth", b.get("auth", "appid")]
+        instr = args.instruction or _doubao_instruction(emotion, persona)
+        if instr:
+            tool_args += ["--instruction", instr]
+        if b.get("emotion"):          # 可选：多情感音色枚举值（如 fear/angry）叠加
+            tool_args += ["--emotion", b["emotion"]]
+            if b.get("emotion_scale"):
+                tool_args += ["--emotion-scale", str(b["emotion_scale"])]
+    else:
+        tool_args += ["--model", model]
+        if voice:
+            tool_args += ["--voice", voice]
+        if is_cosy:
+            # ⚠ 当前 cosyvoice-v3-flash 传 --instruction 会让 SDK call() 返回 None
+            # （本账号/SDK 不收 instruction kwarg）→ 默认不自动拼 instruction，
+            # 情绪靠台词文本 + 音色体现；仅当显式 --instruction 才透传（自担风险）。
+            if args.instruction:
+                tool_args += ["--instruction", args.instruction]
+            if speed is not None:
+                tool_args += ["--speed", str(speed)]
+
+    note = (f"{char or '?'} {kind} · {tool}/{model} voice={voice}"
+            + (f" · 情绪={emotion}" if emotion else ""))
+    runner = str(Path(__file__).resolve().parent / "bodhi-run")
+    cmd = [runner, "--stage", "tts", "--tool", tool, "--ep", ep, "--shot", shot,
+           "--out", out_rel, "--cost-cny", str(cost), "--note", note,
+           "--", *tool_args]
+
+    if is_qwen and emotion:
+        print(f"ℹ qwen3-tts 无 instruction/ speed 通道：情绪『{emotion}』靠台词文本+音色体现。",
+              file=sys.stderr)
+    print(f"→ bodhi tts {ep}.{shot} [{kind}] {tool}/{model} voice={voice} → {out_rel}")
+    rc = subprocess.run(cmd).returncode
+    if rc != 0:
+        print(f"bodhi tts: 生成失败 (exit {rc})；看 _logs/runs/ 最新 stderr", file=sys.stderr)
+        sys.exit(rc)
+    print(f"✓ {out_rel}  →  dashboard 按 shot {shot} 的 {kind} 音轨可预览")
+
+
+# ── cmd: publish ──────────────────────────────────────────────────────
+
+
+def cmd_takes(args):
+    """列单镜所有 video-gen takes 并排：take/prompt sha/cost/dur/exit/sha/strip/note。"""
+    try:
+        ep, shot = args.target.split(".", 1)
+    except ValueError:
+        print("usage: bodhi takes E01.M07", file=sys.stderr); sys.exit(2)
+
+    rp = runs_path(ep)
+    if not rp.exists():
+        print(f"no runs.jsonl at {rp}", file=sys.stderr); sys.exit(2)
+    runs = [r for r in read_jsonl(rp)
+            if r.get("shot") == shot and r.get("stage") == "video-gen"]
+    if not runs:
+        print(f"# {ep}.{shot}  (0 video-gen takes)"); return
+
+    rd = raw_dir(ep, shot)
+    sel_path = rd / f"{ep}.{shot}.selected.json"
+    if not sel_path.exists():
+        # 兼容历史扁平结构
+        sel_path = episode_dir(ep) / "raw" / f"{ep}.{shot}.selected.json"
+    selected_take = None
+    if sel_path.exists():
+        try:
+            selected_take = int(json.loads(sel_path.read_text())["take"])
+        except Exception:
+            pass
+
+    import re as _re
+    rows = []
+    for r in runs:
+        op = r.get("out_path") or ""
+        m = _re.search(r"\.t(\d+)\.", op)
+        take = int(m.group(1)) if m else -1
+        psha = (r.get("prompt_sha256") or "")[:8] or "—"
+        cost = f"¥{r.get('cost_cny') or 0:.1f}"
+        dur = f"{r.get('duration_s') or 0:.0f}s"
+        exit_c = str(r.get("exit", "?"))
+        osha = (r.get("out_sha256") or "")[:8] or "—"
+        strip_p = op.replace(".mp4", ".strip.jpg") if op.endswith(".mp4") else ""
+        strip = strip_p if strip_p and (ROOT / strip_p).exists() else "—"
+        note = (r.get("note") or "").replace("\n", " ")
+        if len(note) > 70:
+            note = note[:67] + "..."
+        mark = "★" if take == selected_take else " "
+        rows.append([mark, str(take), r.get("ts", "")[:19],
+                     psha, cost, dur, exit_c, osha, strip, note])
+
+    headers = ["★", "take", "ts", "psha", "cost", "dur", "exit", "out_sha", "strip", "note"]
+    widths = [max(len(str(r[i])) for r in [headers] + rows) for i in range(len(headers))]
+    fmt = " | ".join(f"{{:<{w}}}" for w in widths)
+    print(f"# {ep}.{shot}  ({len(runs)} video-gen takes, "
+          f"selected={'t%03d' % selected_take if selected_take else '—'})")
+    print(fmt.format(*headers))
+    print("-+-".join("-" * w for w in widths))
+    for r in rows:
+        print(fmt.format(*r))
+    if not selected_take:
+        print(f"\n  hint: bodhi select {ep}.{shot} <take> --reason \"...\"")
+
+
+def cmd_publish(args):
+    """支持两种 asset 引用：
+       1. <dir>          — 目录下唯一 manifest
+       2. <dir>/<name>   — flat 多资产场景，指定资产名
+    """
+    target = ROOT / args.asset_dir
+    if target.is_dir():
+        asset_dir = target
+        manifests = sorted(asset_dir.glob("*.manifest.jsonl"))
+        if not manifests:
+            print(f"no manifest in {asset_dir}", file=sys.stderr); sys.exit(2)
+        if len(manifests) > 1 and not args.name:
+            print(f"multiple manifests in {asset_dir}; pass --name or full path",
+                  file=sys.stderr)
+            sys.exit(2)
+        if args.name:
+            mp = asset_dir / f"{args.name}.manifest.jsonl"
+            if not mp.exists():
+                print(f"no {mp}", file=sys.stderr); sys.exit(2)
+        else:
+            mp = manifests[0]
+        name = mp.name[: -len(".manifest.jsonl")]
+    else:
+        asset_dir = target.parent
+        name = target.name
+        mp = asset_dir / f"{name}.manifest.jsonl"
+        if not mp.exists():
+            print(f"no {mp}", file=sys.stderr); sys.exit(2)
+    rows = read_jsonl(mp)
+    target_v = int(args.version)
+    found = next((r for r in rows if int(r.get("version", -1)) == target_v), None)
+    if not found:
+        print(f"version {target_v} not in manifest {mp}", file=sys.stderr)
+        sys.exit(2)
+    ext = found.get("ext") or Path(found.get("path", "")).suffix.lstrip(".")
+    from bodhi_lib import write_published
+    pub = write_published(asset_dir, name=name, ext=ext, version=target_v,
+                          by=args.by or "system", reason=args.reason or "")
+    rec = {"ts": utcnow_iso(), "kind": "asset.publish", "ep": "series",
+           "asset": relpath(asset_dir / name), "version": target_v,
+           "by": args.by or "system"}
+    append_jsonl(ROOT / "series" / "state-events.jsonl", rec)
+    print(f"published {relpath(asset_dir)}/{name}  v{target_v:03d}  → {relpath(pub)}")
+
+
+# ── cmd: verify ───────────────────────────────────────────────────────
+
+
+# 受管目录：白名单 + 期望覆盖类型
+# kind: "manifest" → 期望 *.manifest.jsonl 覆盖；"runs" → 期望 runs.jsonl 覆盖
+COVERED_DIRS = [
+    ("characters", "manifest"),       # characters/<X>/{base,expressions,costumes,poses}/
+    ("scenes", "manifest"),
+    ("props", "manifest"),
+    ("episodes/*/04b_keyframes", "manifest"),
+    ("episodes/*/04_shot-list", "manifest"),
+    ("episodes/*/raw", "runs"),
+    ("episodes/*/cuts", "runs"),
+    ("episodes/*/audio", "runs"),
+]
+UNTRACKED_DIRS = ["worlds", "trailers", "_legacy", "_logs"]
+LORA_DATASET_NAME = "dataset.manifest.jsonl"
+MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".wav",
+              ".mp3", ".flac", ".m4a"}
+
+
+def _walk_manifests() -> list[tuple[Path, list[dict]]]:
+    """所有 *.manifest.jsonl（不含 dataset.manifest.jsonl 单独处理）。"""
+    out = []
+    for top in ("characters", "scenes", "props", "episodes"):
+        base = ROOT / top
+        if not base.exists():
+            continue
+        for mp in base.rglob("*.manifest.jsonl"):
+            if any(seg.startswith("_") for seg in mp.relative_to(ROOT).parts):
+                continue  # 跳过 _legacy / _archive 等
+            if mp.name == LORA_DATASET_NAME:
+                continue
+            rows = read_jsonl(mp)
+            out.append((mp, rows))
+    return out
+
+
+def _walk_runs() -> list[tuple[Path, list[dict]]]:
+    out = []
+    for p in [ROOT / "series" / "runs.jsonl"] + [
+        ROOT / "episodes" / d.name / "runs.jsonl"
+        for d in (ROOT / "episodes").iterdir()
+        if (ROOT / "episodes").exists() and d.is_dir() and d.name[:1] == "E"
+    ]:
+        if p.exists():
+            out.append((p, read_jsonl(p)))
+    return out
+
+
+def _walk_dataset_manifests() -> list[Path]:
+    """所有 dataset.manifest.jsonl（lora、scene 多视角等）。"""
+    out = []
+    for top in ("characters", "scenes", "props"):
+        base = ROOT / top
+        if not base.exists():
+            continue
+        for ds in base.rglob(LORA_DATASET_NAME):
+            if any(seg.startswith("_") for seg in ds.relative_to(ROOT).parts):
+                continue
+            out.append(ds)
+    return out
+
+
+def _is_under_untracked(p: Path) -> bool:
+    rel = p.relative_to(ROOT).parts
+    return rel and rel[0] in UNTRACKED_DIRS
+
+
+def _is_managed_path(p: Path) -> bool:
+    """p 是否落在受管 lora/ 目录里。"""
+    rel_parts = p.relative_to(ROOT).parts
+    if len(rel_parts) >= 3 and rel_parts[0] == "characters" and "lora" in rel_parts:
+        return True
+    return False
+
+
+def cmd_web(args):
+    """启动 BODHI 制片人预览板 web dashboard。"""
+    import sys as _sys
+    web_dir = ROOT / "scripts" / "bodhi-web"
+    if not (web_dir / "server.py").exists():
+        print(f"未找到 web server：{web_dir/'server.py'}", file=_sys.stderr)
+        _sys.exit(1)
+    _sys.path.insert(0, str(web_dir))
+    import importlib
+    server = importlib.import_module("server")
+    server.serve(port=args.port, rw=args.rw, open_browser=not args.no_open)
+
+
+def cmd_verify(args):
+    eps = [args.ep] if args.ep else None
+    missing = []      # (path, source)
+    mismatch = []     # (path, expected, actual, source)
+    orphans = []      # path
+    pub_errors = []   # (pub_path, version, reason)
+
+    # 1) walk *.manifest.jsonl
+    seen_files: set[Path] = set()
+    n_manifests = 0
+    n_versions = 0
+    for mp, rows in _walk_manifests():
+        if eps and ROOT / "episodes" in mp.parents:
+            ep_dir_name = mp.relative_to(ROOT / "episodes").parts[0]
+            ep_id = ep_dir_name.split("_", 1)[0]
+            if ep_id not in eps:
+                continue
+        n_manifests += 1
+        for row in rows:
+            n_versions += 1
+            path = row.get("path")
+            sha_expected = row.get("sha256")
+            if not path:
+                continue
+            fp = ROOT / path
+            seen_files.add(fp.resolve())
+            if not fp.exists():
+                missing.append((path, f"manifest:{relpath(mp)}"))
+                continue
+            if sha_expected:
+                actual = sha256_file(fp)
+                if actual != sha_expected:
+                    mismatch.append((path, sha_expected, actual,
+                                     f"manifest:{relpath(mp)}"))
+
+        # 2) verify <name>.published.json 一致性
+        name = mp.name[: -len(".manifest.jsonl")]
+        pub = mp.parent / f"{name}.published.json"
+        if pub.exists():
+            try:
+                info = json.loads(pub.read_text(encoding="utf-8"))
+                pv = int(info.get("version", -1))
+                if not any(int(r.get("version", -1)) == pv for r in rows):
+                    pub_errors.append(
+                        (relpath(pub), pv,
+                         f"version v{pv:03d} not present in manifest"))
+                else:
+                    # 检查对应的 vNNN 文件存在
+                    ext = info.get("ext", "png")
+                    target_file = mp.parent / f"{name}.v{pv:03d}.{ext}"
+                    if not target_file.exists():
+                        pub_errors.append(
+                            (relpath(pub), pv,
+                             f"published file missing: {target_file.name}"))
+            except Exception as e:
+                pub_errors.append((relpath(pub), -1, f"parse error: {e}"))
+
+    # 3) walk runs.jsonl
+    n_runs = 0
+    n_runs_with_out = 0
+    n_synthetic_skipped = 0
+    for rp, rows in _walk_runs():
+        if eps and rp.parent.name.split("_", 1)[0] not in eps and rp.parent.name != "series":
+            continue
+        for r in rows:
+            n_runs += 1
+            out_path = r.get("out_path")
+            if not out_path:
+                continue
+            n_runs_with_out += 1
+            fp = ROOT / out_path
+            sha_expected = r.get("out_sha256")
+            if not fp.exists():
+                # synthetic runs（迁移时回填的历史引用，路径可能已经被 slate 改名）跳过
+                if r.get("synthetic"):
+                    n_synthetic_skipped += 1
+                    continue
+                missing.append((out_path, f"run:{r.get('run_id','?')}"))
+                continue
+            seen_files.add(fp.resolve())
+            if sha_expected:
+                actual = sha256_file(fp)
+                if actual != sha_expected:
+                    mismatch.append((out_path, sha_expected, actual,
+                                     f"run:{r.get('run_id','?')}"))
+
+    # 4) walk dataset.manifest.jsonl（lora 训练数据 / scene 多视角等）
+    n_dataset_files = 0
+    for ds in _walk_dataset_manifests():
+        rows = read_jsonl(ds)
+        for row in rows:
+            n_dataset_files += 1
+            path = row.get("path")
+            sha_expected = row.get("sha256")
+            if not path:
+                continue
+            fp = ds.parent / path
+            seen_files.add(fp.resolve())
+            if not fp.exists():
+                missing.append((relpath(fp), f"dataset:{relpath(ds)}"))
+                continue
+            if sha_expected:
+                actual = sha256_file(fp)
+                if actual != sha_expected:
+                    mismatch.append((relpath(fp), sha_expected, actual,
+                                     f"dataset:{relpath(ds)}"))
+
+    # 5) orphan detection — 受管目录下的媒体未被任一 manifest/run 收录
+    orphan_dirs_to_scan = [
+        ROOT / "characters", ROOT / "scenes", ROOT / "props",
+        ROOT / "episodes",
+    ]
+    for top in orphan_dirs_to_scan:
+        if not top.exists():
+            continue
+        for f in top.rglob("*"):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() not in MEDIA_EXTS:
+                continue
+            rel_parts = f.relative_to(ROOT).parts
+            if any(seg.startswith("_") for seg in rel_parts):
+                continue  # 跳过 _legacy / _archive 等
+            if _is_under_untracked(f):
+                continue
+            # 受管 lora 目录下的图：必须在 dataset.manifest.jsonl 里（已 seen 过）
+            if f.resolve() in seen_files:
+                continue
+            orphans.append(relpath(f))
+
+    # ── 输出 ──
+    print(f"# Verify report{ ' (ep '+','.join(eps)+')' if eps else ''}\n")
+    if missing:
+        print(f"## Missing files ({len(missing)})")
+        for path, src in missing:
+            print(f"  ✗ {path}   ← {src}")
+        print()
+    if mismatch:
+        print(f"## SHA mismatch ({len(mismatch)})")
+        for path, exp, actual, src in mismatch:
+            print(f"  ✗ {path}   ← {src}")
+            print(f"      expected {exp[:16]}…")
+            print(f"      actual   {actual[:16]}…")
+        print()
+    if orphans:
+        print(f"## Orphans (media on disk, no manifest/run reference) ({len(orphans)})")
+        for path in orphans:
+            print(f"  ? {path}")
+        print()
+    if pub_errors:
+        print(f"## Published.json errors ({len(pub_errors)})")
+        for pub, v, reason in pub_errors:
+            print(f"  ✗ {pub}: {reason}")
+        print()
+
+    print(f"## Summary")
+    print(f"  manifests checked: {n_manifests} files / {n_versions} versions")
+    print(f"  runs checked:      {n_runs} runs / {n_runs_with_out} with media output")
+    print(f"  dataset files:     {n_dataset_files}")
+    print(f"  missing:  {len(missing)}")
+    print(f"  mismatch: {len(mismatch)}")
+    print(f"  orphans:  {len(orphans)}")
+    print(f"  pub_err:  {len(pub_errors)}")
+    if n_synthetic_skipped:
+        print(f"  synthetic-skipped: {n_synthetic_skipped}  (历史回填 run，文件路径已变)")
+
+    failed = bool(missing or mismatch or pub_errors)
+    if failed:
+        print("  → FAIL")
+        sys.exit(1)
+    if orphans and args.strict:
+        print("  → FAIL (--strict + orphans)")
+        sys.exit(1)
+    print("  → OK")
+
+
+# ── libtv 多通道视频适配器 ────────────────────────────────────────────
+
+
+def cmd_libtv(args):
+    """libtv 通道：build / pull / verify draft 节点（都不扣积分，--run 归用户）。"""
+    import libtv_shot  # _lib 已在 sys.path
+    if args.action == "build":
+        libtv_shot.build(args.prompt_ref, dry=args.dry)
+    elif args.action == "pull":
+        libtv_shot.pull(args.prompt_ref, take=args.take,
+                        project=args.project, by=args.by or "claude", dry=args.dry)
+    elif args.action == "verify":
+        libtv_shot.verify(prompt_ref=args.prompt_ref, node=args.node,
+                          project=args.project)
+
+
+# ── argparse 顶层 ─────────────────────────────────────────────────────
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="bodhi")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("state"); s.add_argument("ep", nargs="?"); s.set_defaults(fn=cmd_state)
+    s = sub.add_parser("ledger"); s.add_argument("ep", nargs="?"); s.set_defaults(fn=cmd_ledger)
+
+    s = sub.add_parser("history")
+    s.add_argument("kind", choices=["shot", "asset", "character"])
+    s.add_argument("target")
+    s.add_argument("--ep", default=None, help="限定 EP（仅 character 用）")
+    s.set_defaults(fn=cmd_history)
+
+    s = sub.add_parser("lint")
+    s.add_argument("ep", nargs="?")
+    s.add_argument("--only", default=None,
+                   help="逗号分隔 check 子集：prompts,refs,legacy,timing,selection,lock-reasons")
+    s.set_defaults(fn=cmd_lint)
+    s = sub.add_parser("dailies"); s.add_argument("ep", nargs="?"); s.set_defaults(fn=cmd_dailies)
+
+    s = sub.add_parser("tasks")
+    s.add_argument("--ep")
+    s.add_argument("--role")
+    s.set_defaults(fn=cmd_tasks)
+
+    s = sub.add_parser("event")
+    s.add_argument("kind")
+    s.add_argument("--ep", required=True)
+    s.add_argument("--shot")
+    s.add_argument("--by")
+    s.add_argument("--note")
+    s.add_argument("--field", action="append",
+                   help="key=value，可多次；自动尝试 int/float 解析")
+    s.set_defaults(fn=cmd_event)
+
+    s = sub.add_parser("select")
+    s.add_argument("target", help="E01.M07")
+    s.add_argument("take", type=int)
+    s.add_argument("--by")
+    s.add_argument("--reason")
+    s.set_defaults(fn=cmd_select)
+
+    s = sub.add_parser("takes")
+    s.add_argument("target", help="E01.M07")
+    s.set_defaults(fn=cmd_takes)
+
+    s = sub.add_parser("tts", help="按 shot 配音：读 shot-list 台词 + 角色 voice.json 绑定 "
+                                   "→ bodhi-run 生成 → 自动落 audio/<scene>/，dashboard 可预览")
+    s.add_argument("target", help="E01.M12")
+    s.add_argument("--kind", default="dx", choices=["dx", "vo"],
+                   help="dx=对白(默认) / vo=旁白")
+    s.add_argument("--text", default=None,
+                   help="覆盖台词文本（默认读 shot-list dialogue/vo 并去 [DX…] 标签）")
+    s.add_argument("--char", default=None,
+                   help="覆盖角色（默认从 [DX 角色，情绪] 标签解析）")
+    s.add_argument("--emotion", default=None,
+                   help="覆盖情绪（默认从标签解析；cosyvoice 走 --instruction）")
+    s.add_argument("--tool", default=None, help="覆盖 provider CLI（默认绑定 / tts-dashscope）")
+    s.add_argument("--model", default=None, help="覆盖 model（默认绑定 / qwen3-tts-flash）")
+    s.add_argument("--voice", default=None, help="覆盖音色 id / fish ref-id")
+    s.add_argument("--speed", type=float, default=None)
+    s.add_argument("--instruction", default=None,
+                   help="cosyvoice 自然语言风格指令（覆盖 persona+情绪 组合）")
+    s.add_argument("--cost-cny", type=float, default=None, dest="cost_cny")
+    s.set_defaults(fn=cmd_tts)
+
+    s = sub.add_parser("publish")
+    s.add_argument("asset_dir", help="<dir> 或 <dir>/<name>")
+    s.add_argument("version", type=int)
+    s.add_argument("--name", help="多资产目录下指定 asset name")
+    s.add_argument("--by")
+    s.add_argument("--reason")
+    s.set_defaults(fn=cmd_publish)
+
+    s = sub.add_parser("verify")
+    s.add_argument("ep", nargs="?")
+    s.add_argument("--strict", action="store_true",
+                   help="orphans 也算失败")
+    s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("libtv", help="多通道视频·libtv 适配器：build/pull/verify draft 节点（0 积分，--run 归用户）")
+    s.add_argument("action", choices=["build", "pull", "verify"])
+    s.add_argument("prompt_ref", help=".prompts/<scene>/<shot>.json")
+    s.add_argument("--node", help="verify 时指定节点 id/名（默认按 shot_id 找）")
+    s.add_argument("--project", "-p", help="项目 UUID（默认从 libtv/<scene>_canvas 推）")
+    s.add_argument("--take", type=int, help="pull 指定 take 号（默认自增）")
+    s.add_argument("--by", help="pull 写 runs.jsonl 的 operator")
+    s.add_argument("--dry", action="store_true", help="只打印不执行")
+    s.set_defaults(fn=cmd_libtv)
+
+    s = sub.add_parser("web", help="启动制片人预览板（本地 web dashboard）")
+    s.add_argument("--port", type=int, default=7788)
+    s.add_argument("--rw", action="store_true",
+                   help="启用写入 API（select / lock_reason / regen）；默认只读")
+    s.add_argument("--no-open", action="store_true", help="不自动开浏览器")
+    s.set_defaults(fn=cmd_web)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

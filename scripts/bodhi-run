@@ -1,0 +1,1013 @@
+#!/usr/bin/env python3
+"""bodhi-run — 工具调用的统一收口 wrapper。
+
+每次调用追加一行到 episodes/<EP>/runs.jsonl（或 series/runs.jsonl），
+并把 stdout/stderr 落到 _logs/runs/<run_id>.{stdout,stderr}.log，
+prompt 内容快照到 _logs/runs/<run_id>.prompt.{json|txt}。
+
+──────────────────────────────────────────────────────────────────────
+推荐用法（新）：prompt 写纯文本 / md，asset/refs/manifest 都自动
+──────────────────────────────────────────────────────────────────────
+最简调用（1 行）—— wrapper 自动推 ep/shot/stage/tool/model/cost/out
+──────────────────────────────────────────────────────────────────────
+
+  # 视频 take
+  bodhi-run --prompt-ref episodes/E01_恒伽达/.prompts/S03a/M12.json
+
+  # first-frame（路径用 .first-frame.json 后缀）
+  bodhi-run --prompt-ref episodes/E01_恒伽达/.prompts/S03a/M12.first-frame.json
+
+  # 共享资产生成（scene/prop/character；asset 路径不含 ep 故需补 --ep + --lock-reason）
+  bodhi-run --prompt-ref scenes/.prompts/02b_摩尼跋罗祠内部.json \\
+    --ep E01 --lock-reason "v002 banana2 重做"
+
+  # TTS
+  bodhi-run --prompt-ref episodes/E01_恒伽达/.prompts/M12.tts.json
+
+  # mesh
+  bodhi-run --prompt-ref props/.prompts/02.mesh.json --ep E01
+
+prompt JSON 路径规约（被 _infer_from_prompt_ref 识别）：
+  episodes/<EP>/.prompts/[<scene>/]<SHOT>.json                → stage=video-gen
+                                  ...<SHOT>.first-frame.json  → stage=first-frame
+                                  ...<SHOT>.tts.json          → stage=tts
+                                  ...<SHOT>.mesh.json         → stage=mesh-gen
+  scenes/.prompts/<stem>.json     → stage=scene-gen, asset=scenes/<stem>
+  scenes/.prompts/<realm>/<stem>.json → asset=scenes/<realm>/<stem>（新场景归位规定目录，见 scenes/realms.json）
+  props/.prompts/<stem>.json      → stage=prop-gen,  asset=props/<stem>
+  characters/<X>/.prompts/<stem>.json → stage=character-gen, asset=characters/<X>/<stem>
+
+schema: bodhi.prompts/v1（tool/model/aspect/refs/prompt/duration_sec 自描述）
+
+──────────────────────────────────────────────────────────────────────
+关键 flag（99% 用例 0-1 个 flag 够；其余覆盖默认时才用）
+──────────────────────────────────────────────────────────────────────
+  --prompt-ref <FILE>    prompt JSON；wrapper 据此推全部其它字段。**最常用**
+  --prompt-text <FILE>   纯文本 / md prompt body；不走 JSON schema 时用
+  --ep <ID>              资产 prompt 必填（镜头 prompt 路径已含 ep 信息）
+  --note <STR>           manifest.note 工艺笔记（可选）
+  --lock-reason <STR>    published.json 的"为啥选这版"理由（--asset 模式强烈建议）
+  --no-exec              dry-run 看 wrapper 派发结果
+  --cost-cny <N>         覆盖自动算（仅当新 tool / 自定义场景）
+  --tool / --model       覆盖 JSON 字段（极少需要）
+  --ref <path>           额外 ref（JSON.refs[] 之外补一张）
+  --asset <STEM>         手工资产模式（路径推不出时）
+  --out / --out-take / --out-version  手工 output 模式（同上）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# ── PATH 自洽：底层生图/视频/TTS CLI（img-* / video-* / tts-* 等）所在目录。
+# 非登录 shell 默认不带该 PATH，会撞 "tool not found"。用 env BODHI_BIN_DIR 指定；
+# 默认 ~/claw/bin。把它注入 PATH 头，调用方无需手动 prefix。
+_CLAW_BIN = os.environ.get("BODHI_BIN_DIR", str(Path.home() / "claw" / "bin"))
+if _CLAW_BIN not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = _CLAW_BIN + os.pathsep + os.environ.get("PATH", "")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "_lib"))
+from bodhi_lib import (  # noqa: E402
+    ROOT,
+    append_jsonl,
+    episode_dir,
+    keyframe_dir,
+    new_run_id,
+    next_take,
+    next_version,
+    raw_dir,
+    relpath,
+    resolve_published,
+    runs_log_dir,
+    runs_path,
+    scene_for_shot,
+    sha256_bytes,
+    sha256_file,
+    slate,
+    utcnow_iso,
+    write_published,
+)
+
+
+# ── asset kind 推断：从路径前缀映射到 manifest 的 kind 字段 ────────────────
+_ASSET_KIND_RULES = (
+    ("characters/", "character"),
+    ("scenes/", "scene"),
+    ("props/", "prop"),
+    ("04b_keyframes/", "first-frame"),
+    ("/cuts/", "cut"),
+    ("/blocking/", "blocking"),
+)
+
+
+def _infer_asset_kind(rel_path: str) -> str | None:
+    norm = "/" + rel_path.replace("\\", "/").lstrip("/")
+    for token, kind in _ASSET_KIND_RULES:
+        marker = token if token.startswith("/") else "/" + token
+        if marker in norm:
+            return kind
+    return None
+
+
+# scene_for_shot 来自 bodhi_lib（共享缓存 + 实现）
+
+
+# ── 自动 --image 注入：哪些工具默认开启 ────────────────────────────────────
+_AUTO_IMAGE_TOOLS = {
+    "img-dreamina-i2i", "img-gemini-i2i", "img-openai-i2i",
+    "img-vertex",  # banana* i2i via Vertex (Cloud credits, free)；带 gen 子命令
+}
+
+
+def _tool_wants_auto_image(tool: str) -> bool:
+    if tool in _AUTO_IMAGE_TOOLS:
+        return True
+    if tool.startswith("video-"):
+        return True
+    return False
+
+
+# ── 成本自动计算（不再让调用方手传 --cost-cny） ─────────────────────────────
+def _compute_cost_cny(tool: str | None, model: str | None,
+                      duration_sec: float | None, stage: str) -> float | None:
+    """按 (tool, model, duration, stage) 算预期成本（¥）；无法识别返回 None。
+
+    标价对齐 §3 canonical：
+      first-frame/scene-gen/prop-gen/character-gen:
+        dreamina i2i (5.0)        ¥0.21
+        gemini i2i  (banana2)     ¥0.30
+        openai i2i  (gpt-image-2 medium) ¥0.55；(high) ¥1.50
+      video-gen:
+        dreamina seedance2.0_vip  ¥0.75/s
+        dreamina seedance2.0      ¥0.43/s
+      tts:
+        minimax / openai           ¥0.30/段
+      mesh-gen:
+        hunyuan / trellis2         ¥0.02
+        hunyuan-paint              ¥0.07
+        step1x3d                   ¥0.10
+      sfx:                         ¥0.05
+    """
+    t = (tool or "").lower()
+    m = (model or "").lower()
+    if stage == "video-gen":
+        # video-dreamina-intl-seedance: intl/CapCut Seedance via CDP UI-automation.
+        # Bills the intl account's own credits (gift/subscription), not domestic ¥ —
+        # flat ¥0.7/s for ledger. Checked before "dreamina" (tool name has it too).
+        if "intl" in t:
+            return round(0.70 * float(duration_sec or 5), 2)
+        if "dreamina" in t:
+            d = float(duration_sec or 6)
+            rate = 0.75 if "vip" in m else 0.43
+            return round(rate * d, 2)
+        return None
+    if stage in ("first-frame", "scene-gen", "prop-gen",
+                 "character-gen", "character-fix"):
+        if "vertex" in t:
+            return 0.0  # banana* via Vertex Cloud credits（免费额度）
+        if "dreamina" in t:
+            return 0.21
+        if "gemini" in t:
+            return 0.30
+        if "openai" in t:
+            if "high" in m:
+                return 1.50
+            return 0.55
+        return None
+    if stage == "tts":
+        if "minimax" in t or "openai" in t:
+            return 0.30
+        if "dashscope" in t or "fish" in t:
+            return 0.10  # qwen3-tts / cosyvoice / fish s2-pro ≈ ¥0.1/段
+        if "doubao" in t:
+            return 0.05  # 豆包 Seed-TTS 2.0：字数包预付（20k 字），单句边际≈¥0.05
+        return None
+    if stage == "mesh-gen":
+        if "trellis" in m:
+            return 0.02
+        if "hunyuan-paint" in m:
+            return 0.07
+        if "hunyuan" in m:
+            return 0.02
+        if "step1x3d" in m:
+            return 0.10
+        return None
+    if stage == "sfx":
+        return 0.05
+    if stage == "music-gen":
+        # 配乐母带：**默认通道 suno**（旋律性 > Lyria，2026-06-16 起）。
+        # ★计价 ¥0.6/次 gen = 返 A/B 两首 → **¥0.3/首（track）**。suno 直调 CLI 生成 +
+        # 本 wrapper --adopt-file 逐 track 登记：**每条 adopt 记 ¥0.3**（A、B 各 0.3，合 ¥0.6/gen）。
+        # Lyria(music-vertex) 走 Vertex Cloud credits（免费），降为 legacy 兜底；MiniMax 估算。
+        if "suno" in t:
+            return 0.30
+        if "vertex" in t:
+            return 0.0
+        if "minimax" in t:
+            return 0.50
+        return None
+    return None
+
+
+# ── prompt-ref 路径自动推导 (ep / shot / stage / asset / ext / out_mode) ───
+# 镜头 prompt：episodes/<EP_FULL>/.prompts/[<scene>/]<SHOT>[.first-frame|.tts|.mesh].json
+# 资产 prompt：<scenes|props|characters/<X>>/.prompts/<asset-stem>.json
+import re as _re_infer
+
+_SHOT_PROMPT_RE = _re_infer.compile(
+    r"^episodes/(?P<ep_full>[^/]+)/\.prompts/(?:(?P<scene>S[\w]+)/)?"
+    r"(?P<shot>M[\w]+?)"
+    r"(?P<suffix>\.first-frame|\.tts)?\.json$"
+)
+# mesh / image asset 都在 _ASSET_PROMPT_RE 处理；mesh 由 .mesh 后缀区分
+# stem 允许带子目录：scenes/.prompts/<realm>/<stem>.json → asset scenes/<realm>/<stem>
+# （新场景图归位规定目录 scenes/<realm>/，见 scenes/realms.json）
+_ASSET_PROMPT_RE = _re_infer.compile(
+    r"^(?P<dir>scenes|props|characters/[^/]+)/\.prompts/"
+    r"(?P<stem>.+?)(?P<suffix>\.mesh)?\.json$"
+)
+# 配乐母带 prompt：episodes/<EP>/.prompts/mx/<cue-id>.music.json
+#   → stage=music-gen，asset 模式落 episodes/<EP>/audio/mx/<cue-id>.vNNN.wav
+#   （cue-id 是命名 motif/主题，非镜号，故独立 regex 不走 _SHOT_PROMPT_RE）
+_MUSIC_PROMPT_RE = _re_infer.compile(
+    r"^episodes/(?P<ep_full>[^/]+)/\.prompts/mx/(?P<cue>[^/]+?)\.music\.json$"
+)
+
+_SUFFIX_TO_STAGE = {
+    "": ("video-gen", "mp4", "take"),
+    ".first-frame": ("first-frame", "png", "version-firstframe"),
+    ".tts": ("tts", "mp3", "version-tts"),
+}
+
+
+def _infer_from_prompt_ref(rel_path: str) -> dict:
+    """返回 {ep,shot,stage,ext,out_mode,asset,asset_kind} 中的可推导子集；
+    未匹配返回 {}。"""
+    m = _MUSIC_PROMPT_RE.match(rel_path)
+    if m:
+        ep_full = m["ep_full"]
+        ep = ep_full.split("_", 1)[0]  # E01_恒伽达 → E01
+        cue = m["cue"]
+        return {
+            "ep": ep,
+            "stage": "music-gen",
+            "asset": f"episodes/{ep_full}/audio/mx/{cue}",
+            "asset_kind": "music",
+            "ext": "wav",
+            "out_mode": "asset",
+        }
+    m = _SHOT_PROMPT_RE.match(rel_path)
+    if m:
+        ep_full = m["ep_full"]
+        ep = ep_full.split("_", 1)[0]  # E01_恒伽达 → E01
+        suffix = m["suffix"] or ""
+        stage, ext, out_mode = _SUFFIX_TO_STAGE[suffix]
+        return {
+            "ep": ep, "shot": m["shot"], "stage": stage,
+            "ext": ext, "out_mode": out_mode,
+        }
+    m = _ASSET_PROMPT_RE.match(rel_path)
+    if m:
+        d = m["dir"]
+        top = d.split("/", 1)[0]
+        kind = {"scenes": "scene", "props": "prop",
+                "characters": "character"}.get(top, "character")
+        if m["suffix"] == ".mesh":
+            return {
+                "stage": "mesh-gen",
+                "asset": f"{d}/{m['stem']}",
+                "asset_kind": kind,
+                "ext": "glb",
+                "out_mode": "asset",
+            }
+        return {
+            "stage": f"{kind}-gen",
+            "asset": f"{d}/{m['stem']}",
+            "asset_kind": kind,
+            "ext": "png",
+            "out_mode": "asset",
+        }
+    return {}
+
+
+# ── character-lock 派生：从 input_refs 路径抽 character/version ──────────
+import re as _re_lock
+
+_CHAR_REF_RE = _re_lock.compile(
+    r"^characters/(?P<character>[^/]+)/(?P<kind>base|expressions|costumes|poses)/"
+    r"(?P<asset>[^/]+?)(?:\.v(?P<version>\d{3}))?\.(?P<ext>[a-z0-9]+)$"
+)
+
+
+def _extract_character_lock(ref_path: str) -> dict | None:
+    """从 input_ref 路径派生 character lock 信息。
+
+    Examples:
+      characters/恒伽达/base/01_富贵相.v003.png →
+        {character: 恒伽达, kind: base, asset: 01_富贵相, version: 3}
+      characters/恒伽达/expressions/shocked.png →
+        {character: 恒伽达, kind: expressions, asset: shocked, version: None}
+    """
+    m = _CHAR_REF_RE.match(ref_path)
+    if not m:
+        return None
+    d = m.groupdict()
+    return {
+        "character": d["character"],
+        "asset_kind": d["kind"],
+        "asset": d["asset"],
+        "version": int(d["version"]) if d["version"] else None,
+    }
+
+
+def _probe_media_duration(mp4_path: Path) -> float | None:
+    """ffprobe 读 video stream duration（秒）。失败返回 None。"""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v",
+             "-show_entries", "stream=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1",
+             str(mp4_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        return round(float(r.stdout.strip()), 3)
+    except (subprocess.SubprocessError, ValueError, FileNotFoundError):
+        return None
+
+
+def _make_strip(mp4_path: Path) -> str | None:
+    """video take 完成后抽 5 帧横向拼图作快速选片缩略。
+
+    输出 <stem>.strip.jpg 与 mp4 同目录。失败返回 None，不阻塞主流程。
+    """
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v",
+             "-show_entries", "stream=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1",
+             str(mp4_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        dur = float(probe.stdout.strip())
+        if dur < 0.5:
+            return None
+    except (subprocess.SubprocessError, ValueError, FileNotFoundError):
+        return None
+    strip = mp4_path.with_name(mp4_path.stem + ".strip.jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-y",
+             "-i", str(mp4_path),
+             "-vf", f"fps=5/{dur:.3f},scale=320:-1,tile=5x1",
+             "-frames:v", "1",
+             str(strip)],
+            check=True, timeout=60,
+        )
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return None
+    return relpath(strip) if strip.exists() else None
+
+
+def parse_ref(ref: str) -> tuple[str, str | None]:
+    """`characters/恒伽达/base/01_富贵相@published` → (当前 published 文件, sha256)
+       `characters/恒伽达/base/01_富贵相` 且存在 `01_富贵相.published.json` → 同上
+       `path/to/file.png` → (path, sha256)
+    """
+    if ref.endswith("@published"):
+        asset_ref = ROOT / ref[: -len("@published")]
+        resolved, _v, _n, _e = resolve_published(asset_ref)
+        return relpath(resolved), sha256_file(resolved)
+    p = ROOT / ref
+    if p.exists():
+        return relpath(p), sha256_file(p)
+    # 尝试当作 asset_ref 解析
+    try:
+        resolved, _v, _n, _e = resolve_published(p)
+        return relpath(resolved), sha256_file(resolved)
+    except Exception:
+        return ref, None
+
+
+def main():
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    # --ep / --shot / --stage 现在可省：wrapper 从 --prompt-ref 路径自动推导
+    # （详见 _infer_from_prompt_ref / canonical reference §1）
+    ap.add_argument("--ep", default=None)
+    ap.add_argument("--shot", default=None)
+    ap.add_argument("--stage", default=None,
+                    help="character-lock|first-frame|video-gen|tts|sfx|...；"
+                         "若提供 --prompt-ref，stage 从路径自动推导（M12.json→video-gen 等）")
+    ap.add_argument("--tool", default=None,
+                    help="底层工具名；可由 prompt JSON 的 tool 字段提供")
+    ap.add_argument("--prompt-ref", default=None,
+                    help="prompt JSON 文件。推荐路径规约见 canonical §5；wrapper 据此推导 "
+                         "ep/shot/stage/asset/cost/output mode，调用方通常无需再传其它 flag")
+    ap.add_argument("--prompt-text", default=None,
+                    help="任意文本/markdown 文件；文件内容即 prompt body。"
+                         "自动 snapshot + 自动注入 --prompt <body> 到 rest。")
+    ap.add_argument("--ref", action="append", default=[])
+    ap.add_argument("--out-take", action="store_true",
+                    help="分配下一个 take 号（默认 ext=mp4）")
+    ap.add_argument("--out-take-ext", default="mp4")
+    ap.add_argument("--out-version", default=None,
+                    help="kind 名（如 first-frame、cut）；分配下一个版本号")
+    ap.add_argument("--out-version-ext", default="png")
+    ap.add_argument("--out-version-dir", default=None,
+                    help="版本产出目录；默认 episodes/<EP>/<kind>s/")
+    ap.add_argument("--out", default=None, help="手工指定产出路径（绝对或相对 ROOT）")
+    ap.add_argument("--asset", default=None,
+                    help="资产 stem（如 scenes/02b_摩尼跋罗祠内部）；自动 next-version + "
+                         "manifest 追加 + published.json 锁版本。")
+    ap.add_argument("--asset-ext", default="png",
+                    help="--asset 模式下的产出扩展名（默认 png）。")
+    ap.add_argument("--asset-kind", default=None,
+                    help="manifest kind 字段。默认按路径推断：scenes/→scene 等。")
+    ap.add_argument("--auto-image-refs", dest="auto_image_refs",
+                    action="store_const", const=True, default=None,
+                    help="把 --ref 解析后路径注入 --image 到 rest（i2i/video 默认开）。")
+    ap.add_argument("--no-auto-image-refs", dest="auto_image_refs",
+                    action="store_const", const=False,
+                    help="关闭 --auto-image-refs。")
+    ap.add_argument("--operator", default="claude")
+    ap.add_argument("--cost-cny", type=float, default=None,
+                    help="预期成本（¥）；缺省时 wrapper 按 tool/model/duration 自动算（见 _compute_cost_cny）")
+    ap.add_argument("--note", default=None,
+                    help="manifest.note 工艺笔记（这次怎么生的、参数细节等）")
+    ap.add_argument("--lock-reason", default=None,
+                    help="published.json lock_reason：「为啥选这版」具体理由。"
+                         "缺省时 fallback 用 --note。--asset 模式强烈建议显式写。")
+    ap.add_argument("--no-exec", action="store_true")
+    ap.add_argument("--adopt-file", default=None,
+                    help="登记一个**已存在**的产物文件（不跑底层工具）：复制到分配的 out 路径后"
+                         "照常算 sha/strip/cost/写 runs.jsonl。用于人工或外部生成的产物回收入库"
+                         "（如即梦国际版 CDP 半自动）。需配 output 模式（--out-take 等）。")
+    ap.add_argument("rest", nargs=argparse.REMAINDER,
+                    help="-- 之后的参数原样转给底层工具")
+    ns = ap.parse_args()
+
+    rest = ns.rest
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+
+    # ── 互斥校验 ────────────────────────────────────────────────────
+    if ns.prompt_ref and ns.prompt_text:
+        print("bodhi-run: --prompt-ref 与 --prompt-text 互斥；建议改用 --prompt-text。",
+              file=sys.stderr)
+        sys.exit(2)
+    if ns.asset and (ns.out or ns.out_take or ns.out_version):
+        print("bodhi-run: --asset 与 --out / --out-take / --out-version 互斥。",
+              file=sys.stderr)
+        sys.exit(2)
+
+    # ── 从 --prompt-ref 路径自动推导 ep/shot/stage/output-mode ─────────
+    # 缺省字段由路径自动填充；CLI 显式优先。
+    if ns.prompt_ref:
+        info = _infer_from_prompt_ref(ns.prompt_ref)
+        if info:
+            if not ns.ep and info.get("ep"):
+                ns.ep = info["ep"]
+            if not ns.shot and info.get("shot"):
+                ns.shot = info["shot"]
+            if not ns.stage and info.get("stage"):
+                ns.stage = info["stage"]
+            # output-mode 自动选（仅当没显式给 --out / --out-take / --out-version / --asset）
+            if not (ns.out or ns.out_take or ns.out_version or ns.asset):
+                om = info.get("out_mode")
+                if om == "take":
+                    ns.out_take = True
+                    if ns.out_take_ext == "mp4":  # 用 inferred ext 覆盖默认
+                        ns.out_take_ext = info.get("ext", "mp4")
+                elif om and om.startswith("version-"):
+                    kind = om.split("-", 1)[1]  # firstframe / tts
+                    kind_map = {"firstframe": "first-frame", "tts": "tts"}
+                    ns.out_version = kind_map.get(kind, kind)
+                    ns.out_version_ext = info.get("ext", "png")
+                elif om == "asset":
+                    ns.asset = info.get("asset")
+                    ns.asset_ext = info.get("ext", "png")
+                    if info.get("asset_kind"):
+                        ns.asset_kind = ns.asset_kind or info.get("asset_kind")
+
+    if not ns.ep:
+        print("bodhi-run: --ep required (and could not infer from --prompt-ref)",
+              file=sys.stderr)
+        sys.exit(2)
+    if not ns.stage:
+        print("bodhi-run: --stage required (and could not infer from --prompt-ref)",
+              file=sys.stderr)
+        sys.exit(2)
+
+    # ── stage 白名单校验 ────────────────────────────────────────────
+    # 计费 stage：调底层付费生成 API，cost_cny 应当 > 0
+    # 派生/锁定 stage：本地或免费操作，cost_cny=0 合理
+    STAGES_PAID = {
+        "scene-gen", "prop-gen", "character-gen", "character-fix",
+        "first-frame", "video-gen", "tts", "sfx",
+        "mesh-gen",  # 单图→3D mesh（img23d hunyuan / hunyuan-paint / trellis2 / step1x3d）
+        "music-gen",  # 配乐母带（music-vertex/Lyria ¥0 · music-minimax 估算）
+    }
+    STAGES_FREE = {
+        "character-lock", "character-lock-fix", "init", "publish", "manual",
+        "scene-lock", "prop-lock",
+    }
+    ALLOWED_STAGES = STAGES_PAID | STAGES_FREE
+    if ns.stage not in ALLOWED_STAGES:
+        print(
+            f"bodhi-run: 未知 stage '{ns.stage}'\n"
+            f"  允许的 stage（计费）: {sorted(STAGES_PAID)}\n"
+            f"  允许的 stage（免费/派生）: {sorted(STAGES_FREE)}\n"
+            f"  若确需新 stage，先在 scripts/bodhi-run 白名单登记。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    # cost-cny 的校验/自动计算延到 prompt JSON 加载完之后（拿到 tool/model/duration 才能算）
+    # 见后面 "── 自动算 cost-cny ──" 段
+
+    run_id = new_run_id()
+    log_dir = runs_log_dir()
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── 解析 input refs ─────────────────────────────────────────────
+    input_refs = []
+    for r in ns.ref:
+        path, h = parse_ref(r)
+        input_refs.append({"path": path, "sha256": h})
+
+    # ── prompt 快照 + 提交前校验 ─────────────────────────────────────
+    prompt_ref_rel = None
+    prompt_snapshot_rel = None
+    prompt_sha = None
+    prompt_text = None
+    prompt_json_field = None  # JSON.prompt 字段（若 prompt-ref 是 JSON）
+    prompt_body = None  # 从 prompt-text 文件读出的 body（自动注入 rest）
+    if ns.prompt_text:
+        pp = ROOT / ns.prompt_text
+        if not pp.exists():
+            print(f"bodhi-run: prompt-text file not found: {pp}", file=sys.stderr)
+            sys.exit(2)
+        prompt_text = pp.read_bytes()
+        if not prompt_text.strip():
+            print(f"bodhi-run: prompt-text file is empty: {pp}", file=sys.stderr)
+            sys.exit(2)
+        prompt_sha = sha256_bytes(prompt_text)
+        prompt_ref_rel = relpath(pp)
+        prompt_body = prompt_text.decode("utf-8")
+        # 文本快照（用文件原扩展名，便于人工读）
+        snap_ext = pp.suffix or ".txt"
+        snap = log_dir / f"{run_id}.prompt{snap_ext}"
+        snap.write_bytes(prompt_text)
+        prompt_snapshot_rel = relpath(snap)
+    prompt_json: dict | None = None  # JSON 自描述 prompt 文件（含 tool/model/refs 等）
+    if ns.prompt_ref:
+        pp = ROOT / ns.prompt_ref
+        if not pp.exists():
+            print(f"bodhi-run: prompt file not found: {pp}", file=sys.stderr)
+            sys.exit(2)
+        prompt_text = pp.read_bytes()
+        prompt_sha = sha256_bytes(prompt_text)
+        prompt_ref_rel = relpath(pp)
+        # 提交前校验 1：若 prompt-ref 是 .json，必须能解析
+        if pp.suffix.lower() == ".json":
+            try:
+                prompt_json = json.loads(prompt_text.decode("utf-8"))
+            except json.JSONDecodeError as e:
+                print(
+                    f"bodhi-run: prompt JSON parse failed: {pp}\n"
+                    f"  line {e.lineno} col {e.colno}: {e.msg}\n"
+                    f"  常见原因：prompt 字段里嵌入了未转义的英文双引号（用 「」 全角替代）",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if isinstance(prompt_json, dict):
+                prompt_json_field = prompt_json.get("prompt")
+                # 提交前校验 2：JSON 的 .prompt 字段（如有）必须非空
+                if "prompt" in prompt_json and (prompt_json_field is None
+                                                or not str(prompt_json_field).strip()):
+                    print(
+                        f"bodhi-run: prompt JSON .prompt 字段为空: {pp}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+        snap = log_dir / f"{run_id}.prompt.json"
+        snap.write_bytes(prompt_text)
+        prompt_snapshot_rel = relpath(snap)
+
+    # ── JSON 自描述：tool fallback + refs 合入 input_refs（cli 优先；JSON 补充） ─
+    if prompt_json:
+        if not ns.tool and prompt_json.get("tool"):
+            ns.tool = prompt_json["tool"]
+        json_refs = prompt_json.get("refs") or prompt_json.get("ref_images") or []
+        if isinstance(json_refs, list):
+            existing_paths = {ir["path"] for ir in input_refs}
+            for r in json_refs:
+                if not isinstance(r, str):
+                    continue
+                path, h = parse_ref(r)
+                if path not in existing_paths:
+                    input_refs.append({"path": path, "sha256": h})
+                    existing_paths.add(path)
+    if not ns.tool:
+        print("bodhi-run: --tool required (or provide 'tool' field in --prompt-ref JSON)",
+              file=sys.stderr)
+        sys.exit(2)
+
+    # ── 自动算 cost-cny（拿到 tool/model/duration 才能算） ─────────────────
+    if ns.stage in STAGES_PAID:
+        _model = None
+        _duration = None
+        if prompt_json:
+            _model = prompt_json.get("model") or prompt_json.get("model_version")
+            _duration = prompt_json.get("duration_sec") or prompt_json.get("duration")
+        auto_cost = _compute_cost_cny(ns.tool, _model, _duration, ns.stage)
+        if ns.cost_cny is None:
+            # 调用方没传：用自动算的；若不能算，要求显式传
+            if auto_cost is None:
+                print(
+                    f"bodhi-run: stage '{ns.stage}' tool={ns.tool} model={_model} "
+                    f"无法自动算 cost；请显式 --cost-cny。\n"
+                    f"  典型标价见 canonical reference §3 / `_compute_cost_cny` 源码。",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            ns.cost_cny = auto_cost
+        elif ns.cost_cny <= 0:
+            print(
+                f"bodhi-run: stage '{ns.stage}' 是付费 stage，--cost-cny 必须 > 0\n"
+                f"  本地工具/0 成本 → stage 改 'manual' 或 --cost-cny 0.001",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        elif auto_cost is not None and abs(ns.cost_cny - auto_cost) > max(0.5, auto_cost * 0.3):
+            # 显式传值与自动算偏差 >30% 或 >¥0.5 → 警告但不阻断
+            print(
+                f"bodhi-run: 警告——显式 --cost-cny {ns.cost_cny:.2f} 与自动算 "
+                f"¥{auto_cost:.2f}（tool={ns.tool} model={_model} dur={_duration}）"
+                f"偏差较大；通常省 --cost-cny 让 wrapper 自己算。",
+                file=sys.stderr,
+            )
+    else:
+        # 免费 stage：cost-cny 没传当 0
+        if ns.cost_cny is None:
+            ns.cost_cny = 0.0
+
+    # ── 自动注入：--prompt-text 把 body 注入 rest --prompt；
+    #            --auto-image-refs 把每个 ref 路径注入 rest --image ──────
+    def _extract_prompt_arg(args):
+        """从 [--prompt, X, ...] 或 [--prompt=X, ...] 提取 prompt 值；不存在返回 None"""
+        for i, a in enumerate(args):
+            if a == "--prompt":
+                return args[i + 1] if i + 1 < len(args) else ""
+            if a.startswith("--prompt="):
+                return a[len("--prompt="):]
+        return None
+
+    def _has_image_arg(args, path):
+        """rest 里是否已经显式带了 --image/--ref/--video <path>（同语义都算）。"""
+        for i, a in enumerate(args):
+            for flag in ("--image", "--ref", "--video"):
+                if (a == flag and i + 1 < len(args) and args[i + 1] == path) \
+                   or a == f"{flag}={path}":
+                    return True
+        return False
+
+    _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+
+    def _ref_inject_flag(tool: str, path: str, n_refs: int) -> str:
+        """选 --image / --ref / --video。video-dreamina 多 ref 走 mm2v；
+        若 ref 是视频扩展名 → --video（mm2v 视频引用），其它 → --ref/--image。"""
+        ext = Path(path).suffix.lower() if path else ""
+        if ext in _VIDEO_EXTS and tool.startswith("video-"):
+            return "--video"
+        if tool.startswith("video-") and n_refs > 1:
+            return "--ref"
+        return "--image"
+
+    if prompt_body is not None and _extract_prompt_arg(rest) is None:
+        rest = list(rest) + ["--prompt", prompt_body]
+
+    # ── JSON 字段自动派发到 rest（CLI 显式优先） ──────────────────────
+    def _maybe_inject(args, flag, value):
+        if value is None or value == "" or value is False:
+            return args
+        for i, a in enumerate(args):
+            if a == flag or a.startswith(flag + "="):
+                return args
+        return list(args) + [flag, str(value)]
+
+    if prompt_json:
+        # prompt body：JSON .prompt → rest --prompt
+        if prompt_json_field and _extract_prompt_arg(rest) is None:
+            rest = list(rest) + ["--prompt", str(prompt_json_field)]
+        # model
+        model = prompt_json.get("model") or prompt_json.get("model_version")
+        rest = _maybe_inject(rest, "--model", model)
+        # aspect/ratio：dreamina/ark 用 ratio，其它（gemini/openai/minimax）用 aspect
+        ar_value = prompt_json.get("aspect") or prompt_json.get("ratio")
+        if ar_value is not None:
+            ar_flag = "--ratio" if (
+                "dreamina" in ns.tool or "ark" in ns.tool
+            ) else "--aspect"
+            rest = _maybe_inject(rest, ar_flag, ar_value)
+        # resolution
+        rest = _maybe_inject(rest, "--resolution", prompt_json.get("resolution"))
+        # duration (video only)
+        if ns.tool.startswith("video-"):
+            rest = _maybe_inject(
+                rest, "--duration",
+                prompt_json.get("duration_sec") or prompt_json.get("duration"),
+            )
+        # extras: 透传任意 key/value（兜底自定义参数）
+        extras = prompt_json.get("extras")
+        if isinstance(extras, dict):
+            for k, v in extras.items():
+                flag = "--" + str(k).replace("_", "-")
+                rest = _maybe_inject(rest, flag, v)
+
+    auto_image = ns.auto_image_refs
+    if auto_image is None:
+        auto_image = _tool_wants_auto_image(ns.tool)
+    if auto_image and input_refs:
+        # video-dreamina：多 ref 走 multimodal2video 模式（--ref 反复），单 ref 才用 --image (i2v)
+        # img-*-i2i：CLI 支持多 --image，沿用 --image
+        # 视频扩展名（.mp4/.mov/.webm/...）→ --video（video-dreamina mm2v 视频 ref）
+        n_refs = len(input_refs)
+        for ir in input_refs:
+            p = ir["path"]
+            if p and not _has_image_arg(rest, p):
+                inject_flag = _ref_inject_flag(ns.tool, p, n_refs)
+                rest = list(rest) + [inject_flag, p]
+
+    # 提交前校验 3：若 rest 含 --prompt，值必须非空（避免 bash $(jq) 解析失败致空串提交）
+    rest_prompt = _extract_prompt_arg(rest)
+    if rest_prompt is not None and not rest_prompt.strip():
+        print(
+            "bodhi-run: 底层工具 --prompt 参数为空字符串——拒绝提交。\n"
+            "  常见原因：bash $(jq -r .prompt FILE) 因 JSON 解析失败返回空串。\n"
+            "  请先 `jq -r .prompt <prompt-ref>` 验证 prompt-ref 解析通过。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    # 提交前校验 4：若 prompt-ref JSON 有 .prompt，且 rest 也传了 --prompt，长度差应 < 50%（早期警告）
+    if prompt_json_field and rest_prompt and rest_prompt.strip():
+        jf_len = len(str(prompt_json_field))
+        rp_len = len(rest_prompt)
+        if jf_len > 0 and abs(jf_len - rp_len) / jf_len > 0.5:
+            print(
+                f"bodhi-run: 警告——prompt-ref.prompt 长度({jf_len}) 与 --prompt 实参长度({rp_len}) 差异 > 50%。\n"
+                f"  可能 jq 解析意外或 prompt 不同步。3 秒后继续提交，Ctrl-C 取消。",
+                file=sys.stderr,
+            )
+            time.sleep(3)
+
+    # ── 产出路径分配 ────────────────────────────────────────────────
+    out_path: Path | None = None
+    asset_info = None  # {asset_dir, name, ext, version} — 用于成功后写 manifest/published
+    if ns.asset:
+        asset_path = Path(ns.asset)
+        asset_dir = ROOT / asset_path.parent if str(asset_path.parent) != "." else ROOT
+        name = asset_path.name
+        ext = ns.asset_ext.lstrip(".")
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        v = next_version(asset_dir, name, ext)
+        out_path = asset_dir / f"{name}.v{v:03d}.{ext}"
+        asset_info = {"asset_dir": asset_dir, "name": name, "ext": ext, "version": v}
+    elif ns.out:
+        out_path = (ROOT / ns.out) if not Path(ns.out).is_absolute() else Path(ns.out)
+    elif ns.out_take:
+        if not ns.shot:
+            print("bodhi-run: --out-take requires --shot", file=sys.stderr)
+            sys.exit(2)
+        rd = raw_dir(ns.ep, ns.shot)
+        rd.mkdir(parents=True, exist_ok=True)
+        n = next_take(rd, ns.ep, ns.shot, ns.out_take_ext)
+        fname = slate(ns.ep, ns.shot, ns.out_take_ext, take=n)
+        out_path = rd / fname
+    elif ns.out_version:
+        if not ns.shot:
+            print("bodhi-run: --out-version requires --shot", file=sys.stderr)
+            sys.exit(2)
+        kind = ns.out_version
+        ext = ns.out_version_ext
+        if ns.out_version_dir:
+            ver_dir = (ROOT / ns.out_version_dir)
+        else:
+            # 默认目录约定：first-frame → 04b_keyframes/<scene>/, cut → cuts/
+            if kind == "first-frame":
+                scene = scene_for_shot(ns.ep, ns.shot)
+                if scene is None:
+                    print(f"bodhi-run: cannot resolve scene for shot {ns.shot} in episode {ns.ep}; "
+                          f"add shot to 04_shot-list/ or pass --out-version-dir explicitly",
+                          file=sys.stderr)
+                    sys.exit(2)
+                ver_dir = keyframe_dir(ns.ep, ns.shot)
+            else:
+                default_dir = {"cut": "cuts"}.get(kind, kind + "s")
+                ver_dir = episode_dir(ns.ep) / default_dir
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        # 这种情形版本扫描的 name 是 EP.SHOT.kind
+        name = f"{ns.ep}.{ns.shot}.{kind}"
+        v = next_version(ver_dir, name, ext)
+        fname = f"{name}.v{v:03d}.{ext}"
+        out_path = ver_dir / fname
+    # 否则 wrapper 不分配，认为底层工具自己写文件（cost 类调用）
+
+    # ── 跑底层命令 ────────────────────────────────────────────────
+    # img-vertex / music-vertex 是子命令式 CLI（<tool> gen --prompt ... --out ...）
+    if ns.tool in ("img-vertex", "music-vertex"):
+        cmd = [ns.tool, "gen"] + list(rest)
+    else:
+        cmd = [ns.tool] + list(rest)
+    # 如果分配了 out_path 且命令里没显式 --out，则注入
+    if out_path is not None and not any(a in ("--out", "-o") for a in rest):
+        cmd += ["--out", str(out_path)]
+
+    stdout_log = log_dir / f"{run_id}.stdout.log"
+    stderr_log = log_dir / f"{run_id}.stderr.log"
+
+    started = time.time()
+    exit_code = 0
+    if ns.adopt_file:
+        # 登记已有文件：不跑工具，复制到分配的 out_path；其余记录流程照常。
+        if out_path is None:
+            print("bodhi-run: --adopt-file 需配 output 模式（--out-take / --out / --out-version / --asset）",
+                  file=sys.stderr)
+            sys.exit(2)
+        src = Path(ns.adopt_file)
+        src = src if src.is_absolute() else (ROOT / src)
+        if not src.exists() or not src.is_file():
+            print(f"bodhi-run: --adopt-file 源文件不存在: {src}", file=sys.stderr)
+            sys.exit(2)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, out_path)
+        stdout_log.write_text(f"[adopt-file] {src} -> {out_path}\n")
+        stderr_log.write_text("")
+        exit_code = 0
+    elif ns.no_exec:
+        exit_code = 0
+        stdout_log.write_text(f"[no-exec] {' '.join(shlex.quote(c) for c in cmd)}\n")
+        stderr_log.write_text("")
+    else:
+        try:
+            with stdout_log.open("wb") as so, stderr_log.open("wb") as se:
+                proc = subprocess.run(cmd, stdout=so, stderr=se, check=False)
+            exit_code = proc.returncode
+        except FileNotFoundError as e:
+            stderr_log.write_text(f"bodhi-run: tool not found: {e}\n")
+            exit_code = 127
+    duration_s = round(time.time() - started, 2)
+
+    # ── 计算产出 sha256 ──────────────────────────────────────────────
+    out_sha = None
+    out_rel = None
+    if out_path is not None:
+        if out_path.exists() and out_path.is_file():
+            out_sha = sha256_file(out_path)
+        out_rel = relpath(out_path)
+
+    # ── 视频 take 自动生成缩略 strip（5 帧拼图）+ 探 media_duration ─────
+    strip_rel = None
+    media_duration_s = None
+    if (exit_code == 0 and out_path is not None and out_path.exists()
+            and out_path.suffix.lower() == ".mp4"
+            and ns.tool.startswith("video-")):
+        strip_rel = _make_strip(out_path)
+        media_duration_s = _probe_media_duration(out_path)
+
+    # ── --asset 模式：成功后自动追加 manifest + 写 published.json ────
+    asset_published_rel = None
+    asset_manifest_rel = None
+    if (asset_info and exit_code == 0 and out_path is not None
+            and out_path.exists() and out_path.is_file()):
+        asset_dir = asset_info["asset_dir"]
+        name = asset_info["name"]
+        ext = asset_info["ext"]
+        version = asset_info["version"]
+        kind = ns.asset_kind or _infer_asset_kind(relpath(out_path)) or "asset"
+        src_refs = ", ".join(ir["path"] for ir in input_refs if ir.get("path")) or None
+        mrec = {
+            "ts": utcnow_iso(),
+            "version": version,
+            "kind": kind,
+            "name": name,
+            "path": relpath(out_path),
+            "src": f"{ns.tool}" + (f" ({src_refs})" if src_refs else ""),
+            "ext": ext,
+            "sha256": out_sha,
+            "produced_by_run": run_id,
+            "tool": ns.tool,
+            "cost_cny": ns.cost_cny,
+            "by": ns.operator,
+            "note": ns.note,
+        }
+        manifest_path = asset_dir / f"{name}.manifest.jsonl"
+        append_jsonl(manifest_path, mrec)
+        asset_manifest_rel = relpath(manifest_path)
+        lock_reason = ns.lock_reason or ns.note or "auto-published by bodhi-run"
+        pub = write_published(
+            asset_dir, name=name, ext=ext, version=version,
+            by=ns.operator, reason=lock_reason,
+        )
+        if not ns.lock_reason:
+            print(
+                f"  ⚠ published.json lock_reason 缺省（沿用 --note 或 auto）；"
+                f"建议下次 --lock-reason \"为啥选这版\"",
+                file=sys.stderr,
+            )
+        asset_published_rel = relpath(pub)
+
+    # ── 写 runs.jsonl ────────────────────────────────────────────────
+    record = {
+        "run_id": run_id,
+        "ts": utcnow_iso(),
+        "ep": ns.ep,
+        "shot": ns.shot,
+        "stage": ns.stage,
+        "tool": ns.tool,
+        "args": rest,
+        "prompt_ref": prompt_ref_rel,
+        "prompt_snapshot": prompt_snapshot_rel,
+        "prompt_sha256": prompt_sha,
+        "input_refs": input_refs,
+        "out_path": out_rel,
+        "out_sha256": out_sha,
+        "cost_cny": ns.cost_cny,
+        "duration_s": duration_s,
+        "media_duration_s": media_duration_s,
+        "exit": exit_code,
+        "operator": ns.operator,
+        "stdout_log": relpath(stdout_log),
+        "stderr_log": relpath(stderr_log),
+        "note": ns.note,
+    }
+    # --no-exec dry-run 绝不落账：不写 runs.jsonl / character-lock（否则灌水 ledger + 假 lock）
+    if not ns.no_exec:
+        append_jsonl(runs_path(ns.ep), record)
+
+    # ── character-lock 派生：first-frame/video-gen + 有 character ref 时写一行 ──
+    char_locks_added = []
+    if (not ns.no_exec and exit_code == 0 and ns.shot
+            and ns.stage in ("first-frame", "video-gen", "scene-gen")):
+        seen = set()
+        for ir in input_refs:
+            cl = _extract_character_lock(ir.get("path") or "")
+            if not cl:
+                continue
+            key = (cl["character"], cl["asset_kind"], cl["asset"])
+            if key in seen:
+                continue
+            seen.add(key)
+            lock_rec = {
+                "ts": utcnow_iso(),
+                "ep": ns.ep,
+                "shot": ns.shot,
+                "stage": ns.stage,
+                **cl,
+                "ref_path": ir.get("path"),
+                "ref_sha256": ir.get("sha256"),
+                "run_id": run_id,
+            }
+            cl_path = episode_dir(ns.ep) / "character-lock.jsonl"
+            append_jsonl(cl_path, lock_rec)
+            char_locks_added.append(
+                f"{cl['character']}.{cl['asset_kind']}/{cl['asset']}"
+                + (f".v{cl['version']:03d}" if cl['version'] else "")
+            )
+
+    # 摘要打印一行
+    summary = (
+        f"[bodhi-run]{' [no-exec 未落账]' if ns.no_exec else ''} {run_id} "
+        f"ep={ns.ep} shot={ns.shot or '-'} "
+        f"stage={ns.stage} tool={ns.tool} exit={exit_code} "
+        f"out={out_rel or '-'} cost=¥{ns.cost_cny:.2f} {duration_s:.1f}s"
+    )
+    print(summary)
+    if strip_rel:
+        print(f"  strip={strip_rel}")
+    if asset_published_rel:
+        print(f"  asset: manifest+={asset_manifest_rel}  "
+              f"published→v{asset_info['version']:03d} ({asset_published_rel})")
+    if char_locks_added:
+        print(f"  character-lock+={len(char_locks_added)}: {', '.join(char_locks_added[:5])}"
+              + (" ..." if len(char_locks_added) > 5 else ""))
+    # 视频成功 take 的选片提示（不自动 lock，提醒人工 select）
+    if (exit_code == 0 and ns.shot and out_rel
+            and out_rel.endswith(".mp4") and ns.tool.startswith("video-")):
+        import re as _re
+        m = _re.search(r"\.t(\d+)\.", out_rel)
+        if m:
+            print(f"  hint: 选片 → bodhi takes {ns.ep}.{ns.shot}  /  "
+                  f"bodhi select {ns.ep}.{ns.shot} {int(m.group(1))} --reason \"...\"")
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

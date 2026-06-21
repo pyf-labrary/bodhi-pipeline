@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# extract-last-frame --input <video.mp4> --out <frame.png>
+# 兼容 bodhi-run 的 --out 注入约定；用 ffmpeg 抽视频末帧。
+set -euo pipefail
+
+INPUT=""
+OUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --input) INPUT="$2"; shift 2 ;;
+    --out)   OUT="$2";   shift 2 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+[[ -z "$INPUT" || -z "$OUT" ]] && { echo "usage: --input <mp4> --out <png>" >&2; exit 2; }
+[[ -f "$INPUT" ]] || { echo "input not found: $INPUT" >&2; exit 3; }
+
+mkdir -p "$(dirname "$OUT")"
+ffmpeg -y -sseof -0.1 -i "$INPUT" -vframes 1 -q:v 1 "$OUT" 2>&1 | tail -5
+[[ -f "$OUT" ]] && echo "extracted: $OUT"

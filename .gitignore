@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.cache/
+
+# build / export output
+_export/
+_site/
+
+# your content & runtime — bring your own; never commit
+episodes/
+characters/
+series/
+scenes/
+props/
+voices/
+worlds/
+trailers/
+ledger/
+*.env
+runs.jsonl
+state-events.jsonl
